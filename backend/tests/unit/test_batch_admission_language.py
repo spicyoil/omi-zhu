@@ -3,6 +3,7 @@
 from copy import deepcopy
 import hashlib
 import io
+import os
 from types import SimpleNamespace
 import wave
 from unittest.mock import Mock
@@ -22,6 +23,7 @@ from utils import funded_processing, stt_cap_dispatch
 from utils.batch_pipeline import intake
 from utils.batch_pipeline.audio import audio_unit
 from utils.batch_pipeline.intake_outcome import IntakeRouteEvidence
+from utils.batch_pipeline.repair_lineage import LANGUAGE_KEYS, LINEAGE_KEYS, recorded_lineage
 from utils.sync import final_pass_rehome
 
 
@@ -286,6 +288,25 @@ async def test_each_speech_unit_keeps_its_own_language_and_a_silent_unit_never_i
 
 
 @pytest.mark.asyncio
+async def test_admission_records_the_frozen_lineage_and_each_units_frozen_language(monkeypatch):
+    # A later missing-input repair replays exactly these; it never re-derives them (lead 6d0246).
+    speaking(monkeypatch, SPEECH, None)
+    answers = iter([decision('en', True), decision('und', False, 0.0)])
+    store = MemoryStore()
+    store.namespace = 'batch_pipeline_test'
+    _, staged, _, contexts = await _upload_all_units(
+        monkeypatch, user_language='en', unit_count=2, decision=lambda *a, **k: next(answers), store=store
+    )
+    record = intake.admit.call_args.kwargs['intake']
+    for context in contexts:  # exactly what admission froze into each staged unit
+        assert recorded_lineage(record['repair_lineage']) == {key: context.get(key) for key in LINEAGE_KEYS}
+    assert record['repair_languages'] == {
+        work.segment_id: {key: context[key] for key in LANGUAGE_KEYS} for work, context in zip(staged, contexts)
+    }
+    assert [proof['stt_language'] for proof in record['repair_languages'].values()] == ['en', 'und']
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('single,expected', [(False, intake.SAMPLE_SCAN_SECONDS), (True, 7200.0)])
 async def test_sampled_upload_decodes_units_no_longer_than_the_hold_bound(monkeypatch, single, expected):
     speaking(monkeypatch)
@@ -456,6 +477,63 @@ async def test_refused_sample_probe_keeps_the_refusal_instead_of_legacy(monkeypa
     assert probe.call_count == 1
     assert response is not None and response.status_code == 503 and staged == []
     excluded.assert_not_called()
+
+
+def destructive_decode(monkeypatch):
+    """WAL decode deletes every input it reads (utils.sync.files.decode_files_to_wav)."""
+    seen = []
+
+    def decode_for_intake(paths, max_seconds, *args, **kwargs):
+        seen.extend(paths)
+        for path in paths:
+            os.remove(path)
+        yield audio_unit(100, b'\x01\x00' * 16000)
+
+    monkeypatch.setattr(intake, 'decode_for_intake', decode_for_intake)
+    return seen
+
+
+def wal_upload(tmp_path):
+    path = tmp_path / 'audio_omi_pcm16_16000_1_fs160_1761955200.bin'
+    path.write_bytes(b'synthetic-wal')
+    return path
+
+
+@pytest.mark.asyncio
+async def test_refused_sample_leaves_the_upload_for_legacy_staging(monkeypatch, tmp_path):
+    speaking(monkeypatch)
+    seen = destructive_decode(monkeypatch)
+    wal = wal_upload(tmp_path)
+    response, staged, _ = await upload(
+        monkeypatch, user_language='en', mode='on', decision=decision('ja', False), paths=[str(wal)]
+    )
+    assert response is None and staged == []
+    # Legacy stages these exact bytes next; a consumed file answered 503 sync_dispatch_unavailable on every retry.
+    assert wal.read_bytes() == b'synthetic-wal'
+    assert seen != [str(wal)] and [os.path.basename(path) for path in seen] == [wal.name]
+    assert not os.path.exists(os.path.dirname(seen[0]))
+
+
+@pytest.mark.asyncio
+async def test_repeated_upload_name_is_never_acknowledged(monkeypatch, tmp_path):
+    # Two bodies under one name share one router file: the first is already overwritten.
+    speaking(monkeypatch)
+    seen = destructive_decode(monkeypatch)
+    wal = wal_upload(tmp_path)
+    response, staged, probe = await upload(monkeypatch, user_language='en', mode='on', paths=[str(wal), str(wal)])
+    assert response is not None and response.status_code == 503 and staged == [] and seen == []
+    assert not probe.called and wal.read_bytes() == b'synthetic-wal'
+
+
+@pytest.mark.asyncio
+async def test_admitted_sample_leaves_no_private_link_behind(monkeypatch, tmp_path):
+    speaking(monkeypatch)
+    seen = destructive_decode(monkeypatch)
+    wal = wal_upload(tmp_path)
+    response, staged, _ = await upload(monkeypatch, user_language='en', mode='on', paths=[str(wal)])
+    assert admitted(response, staged)
+    # The router's own finally still removes the caller's file; the private link is intake's.
+    assert wal.exists() and not os.path.exists(os.path.dirname(seen[0]))
 
 
 @pytest.mark.asyncio

@@ -47,10 +47,10 @@ extension CaptureCommittedCustody on LocalWalSyncImpl {
       if (!_isCurrent(generation)) return;
       ClientRefactorFlags.compare('custody_commit', committed == (wal.status == WalStatus.synced && wal.syncedAt > 0));
       if (release && committed) {
-        wal.status = WalStatus.synced;
-        wal.syncedAt = _now().millisecondsSinceEpoch ~/ 1000;
-        wal.keptForTranscriptRecovery = false;
-        released.add(wal);
+        // Omi Zhu: an Omi capture-commit is not proof our server stored the
+        // file. Leave the WAL pending so the ARM drain can confirm sha256
+        // before the phone copy is deleted.
+        continue;
       }
     }
     return;
@@ -74,6 +74,7 @@ extension CaptureCommittedCustody on LocalWalSyncImpl {
     List<(int, int)>? transcriptSpans,
     int? conversationStartSeconds,
     String? failClosedReason,
+    bool allowTranscriptCoverageFallback = false,
   }) async {
     final generation = _sessionGeneration;
     final useCommits = await ClientRefactorFlags.custodyRelease();
@@ -86,33 +87,35 @@ extension CaptureCommittedCustody on LocalWalSyncImpl {
     final spans =
         failClosedReason == null && transcriptSpans != null && transcriptSpans.isNotEmpty ? transcriptSpans : null;
     final reason = failClosedReason ?? (spans != null ? null : 'no_spans');
-    final nowSeconds = _now().millisecondsSinceEpoch ~/ 1000;
     final covered = <Wal>[], kept = <Wal>[];
     for (final wal in stamped) {
       // Only phone-side pending copies and transport-only synced ones (socket sends, never
       // server-confirmed) are judged; in-flight, durable and terminal copies never regress.
       final eligible = !wal.holdForUser &&
+          !wal.onDeviceOnly &&
           !wal.isSyncing &&
           (wal.storage == WalStorage.disk || wal.storage == WalStorage.mem) &&
           (wal.status == WalStatus.miss || wal.status == WalStatus.synced && wal.syncedAt == 0);
-      if (!eligible || useCommits && wal.onDeviceOnly) continue;
+      if (!eligible) continue;
       final legacyCovered =
           spans != null && walCoveredByTranscript(wal, spans, conversationStartSeconds ?? sessionStartSeconds);
       final committed = await captureCommits.covers(_currentWalOwnerUid(), wal);
       if (!_isCurrent(generation)) return (released: 0, kept: 0);
       ClientRefactorFlags.compare('custody_release', legacyCovered == committed);
       // refactor: superseded by CaptureCommittedJournal when custody_capture_committed_release=true
-      if (useCommits ? committed : legacyCovered) {
-        wal.status = WalStatus.synced;
-        wal.syncedAt = nowSeconds;
-        wal.keptForTranscriptRecovery = false;
-        covered.add(wal);
-      } else {
-        // An uncovered transport-only synced copy reclassifies to miss so
-        // fail-closed recovery uploads it instead of status-skipping it.
-        _keepForTranscriptRepair(wal);
-        kept.add(wal);
+      // Live custom STT sends suggested_transcript segments from the client's primary STT socket
+      // without server audio-frame receipts, so verified transcript span coverage still releases it.
+      final isCovered = useCommits
+          ? committed || (allowTranscriptCoverageFallback && wal.ownerUid == _currentWalOwnerUid() && legacyCovered)
+          : legacyCovered;
+      if (isCovered) {
+        // Omi Zhu: Omi transcript coverage is not a stored copy. The phone
+        // file stays pending for the ARM drain instead of being released.
+        DebugLogManager.logEvent('arm_retain_covered_for_upload', {'walId': wal.id});
       }
+      // Transport-only copies reclassify to miss so the next sync uploads them.
+      _keepForTranscriptRepair(wal);
+      kept.add(wal);
     }
     if (covered.isNotEmpty || kept.isNotEmpty) {
       try {

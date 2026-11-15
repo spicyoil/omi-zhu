@@ -1,3 +1,10 @@
+// The phone's single audio-custody ledger (wals.json + .bin files) and its
+// upload drain: every captured byte the server has not confirmed lives here,
+// and every upload path funnels through this ledger's gate.
+//
+// One ledger and one uploader is the contract that makes crash, retry and
+// account-change safe -- producers hand finished files to addExternalWal and
+// never upload, poll or delete audio on their own (CUSTODY.md).
 import 'package:omi/services/capture/local_stt_custody.dart';
 import 'dart:async';
 import 'native_custody_diagnostics.dart';
@@ -42,6 +49,8 @@ import 'package:omi/services/on_device/on_device_transcription_controller.dart';
 import 'package:omi/services/on_device/on_device_overflow_intake.dart';
 import 'package:omi/services/wals/sync_upload_gate.dart';
 import 'package:omi/services/wals/arm_offline_uploader.dart';
+import 'package:omi/backend/http/api/sync_upload_refusal.dart';
+import 'package:omi/services/wals/recording_wait_deferrals.dart';
 import 'package:omi/services/wals/wal_evidence_runs.dart';
 import 'package:omi/utils/debug_log_manager.dart';
 import 'package:omi/utils/logger.dart';
@@ -50,6 +59,7 @@ import 'package:omi/utils/wal_file_manager.dart';
 import 'capture_committed_journal.dart';
 import 'package:omi/backend/schema/capture_committed_event.dart';
 import 'package:omi/services/experiments/client_refactor_flags.dart';
+import 'package:omi/services/wals/upload_trace.dart';
 
 part 'capture_committed_custody.dart';
 part 'on_device_prepared_upload.dart';
@@ -75,9 +85,15 @@ class LocalWalSyncImpl with WidgetsBindingObserver implements LocalWalSync {
   late final WatchLiveCoverage watchCoverage = WatchLiveCoverage(getApplicationDocumentsDirectory, now: _now);
   late final NativeRecordingIntake nativeIntake = NativeRecordingIntake(this, coverage: watchCoverage);
   Future<void> intakeNativeRecordings() async {
+    final generation = _sessionGeneration;
+    final uid = SharedPreferencesUtil().uid;
     await walReady;
+    if (!_isCurrent(generation) || uid != SharedPreferencesUtil().uid) return;
     await intakeOnDeviceOverflow(this);
+    if (!_isCurrent(generation) || uid != SharedPreferencesUtil().uid) return;
     await nativeIntake.scan();
+    if (!_isCurrent(generation) || uid != SharedPreferencesUtil().uid) return;
+    await _rehydrateForCurrentUser();
   }
 
   /// A minute recovery receipt can arrive before the normal flush timer. Seal
@@ -138,6 +154,19 @@ class LocalWalSyncImpl with WidgetsBindingObserver implements LocalWalSync {
 
   IWalSyncListener listener;
 
+  /// Called after the server accepts an upload, with that upload's recording.
+  /// The end-of-recording reporter uses it to say when nothing is left to send.
+  void Function(String? recordingSessionId)? onRecordingUploadAccepted;
+
+  /// Sealed files of [recordingSessionId] the server has not accepted yet,
+  /// limited to audio that starts at or before [through] when given.
+  int pendingWalsForRecording(String recordingSessionId, {DateTime? through}) => _wals
+      .where((wal) =>
+          wal.recordingSessionId == recordingSessionId &&
+          (wal.status == WalStatus.inProgress || wal.status == WalStatus.miss) &&
+          (through == null || wal.timerStart <= through.millisecondsSinceEpoch ~/ 1000))
+      .length;
+
   int _framesPerSecond = 100;
   BleAudioCodec _codec = BleAudioCodec.opus;
   BleAudioCodec get currentCodec => _codec;
@@ -196,6 +225,9 @@ class LocalWalSyncImpl with WidgetsBindingObserver implements LocalWalSync {
   /// ('legacy'), or was created by the current account.
   bool _walAdmittedAtLoad(Wal wal) {
     final owner = wal.ownerUid;
+    // Native migration must resolve receipt ownership before any reader/drain sees it.
+    final batch = wal.filePath?.split('/').last.startsWith('audio_omibatch') ?? false;
+    if (batch && (owner == null || owner.isEmpty || owner == 'legacy')) return false;
     return owner == null || owner == 'legacy' || owner == _currentWalOwnerUid();
   }
 
@@ -293,6 +325,7 @@ class LocalWalSyncImpl with WidgetsBindingObserver implements LocalWalSync {
   final Future<DeviceConnection?> Function(String deviceId)? _connectionResolver;
 
   DateTime _now() => _nowOverride?.call() ?? DateTime.now();
+  late final RecordingWaitDeferrals _recordingWaits = RecordingWaitDeferrals(_now);
 
   Future<void> _sleep(Duration duration) => (_sleepOverride ?? Future<void>.delayed)(duration);
 
@@ -304,7 +337,14 @@ class LocalWalSyncImpl with WidgetsBindingObserver implements LocalWalSync {
           ? (SyncJobPoller.instance..persistMissingWith(PreferencesSyncJobMissingStore()))
           : SyncJobPoller(clock: _now));
   Future<SyncJobFetch> _jobStatusFetcher(String jobId) =>
-      _jobPoller.fetch(jobId, _jobStatusFetcherOverride ?? fetchSyncJobStatus);
+      _jobPoller.fetch(jobId, _jobStatusFetcherOverride ?? _armRejectsOmiSyncJob);
+
+  /// Omi Zhu: leftover `uploaded` rows must not be resolved against Omi's
+  /// `/v2/sync-local-files/{id}`. Reporting the job missing makes the new
+  /// reconciler return the file to `miss`, so the ARM drain confirms it with
+  /// sha256 before the phone copy can be deleted.
+  Future<SyncJobFetch> _armRejectsOmiSyncJob(String jobId) async => const SyncJobFetch(SyncJobFetchOutcome.notFound);
+
   bool get hasUploadedWals => _indexInventory.uploaded.any(_activeWals.containsIdentity);
   Future<SyncLocalFilesResponse>? _reconcileInFlight;
   DateTime? _nextReconcilePassAt;
@@ -388,6 +428,14 @@ class LocalWalSyncImpl with WidgetsBindingObserver implements LocalWalSync {
 
   @visibleForTesting
   List<Wal> get testRetiredWals => _retiredWals;
+
+  /// Test seam: a future that completes when every WAL buffer operation
+  /// already enqueued (seals, drains, flushes, index saves) has finished.
+  /// Lets tests await fire-and-forget paths such as the lifecycle-pause seal
+  /// deterministically, without wall-clock sleeps and without performing the
+  /// work themselves.
+  @visibleForTesting
+  Future<void> get testWalIoQuiescent => _bufferQueue;
 
   @override
   void cancelSync() {
@@ -1405,6 +1453,8 @@ class LocalWalSyncImpl with WidgetsBindingObserver implements LocalWalSync {
 
   @override
   Future<int> purgeAccountWals(String uid) => _purgeAccountWals(uid);
+  @override
+  Future<void> rehydrateForCurrentUser() => _rehydrateForCurrentUser();
 
   Future<int> _removeExpiredSyncedCopies() async {
     final prefs = SharedPreferencesUtil();
@@ -2056,6 +2106,7 @@ class LocalWalSyncImpl with WidgetsBindingObserver implements LocalWalSync {
           .where((wal) =>
               isAutoUploadEligible(wal, nowSeconds: batchNowSeconds) &&
               !attemptedWalIds.contains(walAttemptKey(wal)) &&
+              !_recordingWaits.isWaiting(wal.conversationId) &&
               (wal.status != WalStatus.uploadRejected || refusalRetries < walMaxRefusalRetriesPerDrain))
           .toList();
       final pending = eligible.where((wal) => !liveCaptureOnly || isLiveCaptureWal(wal, batchNowSeconds)).toList();
@@ -2192,14 +2243,15 @@ class LocalWalSyncImpl with WidgetsBindingObserver implements LocalWalSync {
 
       _notifyUpdated(generation);
       try {
-        // Upload only — return as soon as the server acknowledges. We do NOT
-        // wait for server-side processing here; the reconciler resolves the
-        // job_id later. Only WALs that actually became files (batchWals) are
-        // mutated — corrupted ones already short-circuited above.
+        // Only WALs that actually became files (batchWals) are mutated —
+        // corrupted ones already short-circuited above. The bytes go to the
+        // ARM server below, not to Omi's upload gate.
         if (!await reserveRefusalRetries(batchWals, generation, batchNowSeconds)) return resp;
-        // Omi Zhu: offline audio goes only to the ARM server, never to Omi.
-        // A WAL is finished (synced + phone copy deleted) only when the server
-        // returned 200 and confirmed that file stored with a matching sha256.
+        // Omi Zhu: this drain is the new seal/upload pipeline (batching, refusal
+        // reservation, custody). The bytes themselves go only to the ARM server.
+        // A WAL is synced and its phone copy deleted only after HTTP 200 with
+        // stored:true and a sha256 that matches the phone. Unconfirmed files
+        // stay `miss` for the next sync. There is no Omi upload and no 202 job.
         final armResult = await ArmOfflineUploader.upload(files);
         final nowSeconds = _now().millisecondsSinceEpoch ~/ 1000;
         final confirmedWals = <Wal>[];
@@ -2215,6 +2267,7 @@ class LocalWalSyncImpl with WidgetsBindingObserver implements LocalWalSync {
           if (_isCurrent(generation)) listener.onWalSynced(wal);
         }
         _clearRecoveryMarkers(confirmedWals, generation);
+        _observeNativeUpload(confirmedWals);
         for (final wal in confirmedWals) {
           await _deleteWal(wal, generation: generation);
         }
@@ -2232,6 +2285,8 @@ class LocalWalSyncImpl with WidgetsBindingObserver implements LocalWalSync {
         serverUnavailableStreak = 0;
         reportUploadProgress();
       } on SyncRateLimitedException {
+        UploadTrace.instance.noteGate('rate_limited');
+        UploadTrace.instance.noteGate('rate_limited');
         // The cooldown is account-global, so every remaining batch would hit it too.
         DebugLogManager.logEvent('local_upload_rate_limited', {'until': '${SyncRateLimiter.instance.until}'});
         for (final wal in batchWals) {
@@ -2322,7 +2377,10 @@ class LocalWalSyncImpl with WidgetsBindingObserver implements LocalWalSync {
           'statusCode': e.statusCode,
           'terminal': definitive,
         });
-        if (e.statusCode >= 500 && (e.retryAfterSeconds ?? 0) <= 0) {
+        final scopedWait = isRecordingScopedSyncWaitReasonCode(e.reasonCode);
+        final recordingWait =
+            scopedWait && _recordingWaits.defer(batchConversationId, e.recordingWaitSeconds ?? e.retryAfterSeconds);
+        if (e.statusCode >= 500 && !recordingWait && (scopedWait || (e.retryAfterSeconds ?? 0) <= 0)) {
           // Unscoped 5xx (e.g. platform shedding under load): the server gave
           // no pacing, so the drain pauses briefly and grows the pause with
           // each consecutive refusal instead of immediately re-uploading the
@@ -2471,13 +2529,13 @@ class LocalWalSyncImpl with WidgetsBindingObserver implements LocalWalSync {
     }
 
     try {
-      // Omi Zhu: offline audio goes only to the ARM server, never to Omi.
+      // Omi Zhu: same ARM confirmation as the batch drain. A missing sha256
+      // match leaves the phone copy in place and retries on the next sync.
       final armResult = await ArmOfflineUploader.upload([walFile]);
       walToSync.isSyncing = false;
       walToSync.syncStartedAt = null;
       walToSync.syncEtaSeconds = null;
       if (!armResult.confirmedPaths.contains(walFile.path)) {
-        // Not confirmed: keep the phone copy for retry on the next sync.
         throw const ArmUploadException('ARM server did not confirm the file');
       }
       walToSync.holdForUser = false;
@@ -2488,9 +2546,10 @@ class LocalWalSyncImpl with WidgetsBindingObserver implements LocalWalSync {
       DebugLogManager.logInfo('Single WAL uploaded to ARM', {'walId': wal.id});
       if (_isCurrent(generation)) listener.onWalSynced(wal);
       _clearRecoveryMarkers([walToSync], generation);
-      // Server confirmed: drop the phone copy. Index is saved below.
+      _observeNativeUpload([walToSync]);
       await _deleteWal(walToSync, generation: generation);
     } on SyncRateLimitedException {
+      UploadTrace.instance.noteGate('rate_limited');
       // Account-level rate limit — leave the WAL pending without consuming its
       // retry budget. The global upload gate owns the cooldown.
       DebugLogManager.logEvent('single_wal_rate_limited', {'walId': wal.id});

@@ -228,8 +228,8 @@ def workload_only(spec):
 
 
 def build_rollback(old):
-    """Exact step_fast.build(old, 12, rollback=True) patch and drift assertions."""
-    assert old['maxReplicas'] == 12, 'Unexpected cap'
+    """Restore rollback capacity, including an operator-capped workload HPA."""
+    assert type(old['maxReplicas']) is int and 1 <= old['maxReplicas'] <= ROLLBACK_REPLICAS, 'Unexpected cap'
     metrics = old['metrics']
     names = [m.get('pods', m.get('external', {})).get('metric', {}).get('name') for m in metrics]
     assert set(names) <= {
@@ -262,6 +262,13 @@ def build_rollback(old):
     restored.append(copy.deepcopy(LATENCY))
     return [
         {'op': 'test', 'path': '/spec', 'value': copy.deepcopy(old)},
+        # Restore the cap in the same atomic patch as the floor, or Kubernetes
+        # rejects minReplicas=12 under an operator's maxReplicas=4/6 cap.
+        *(
+            [{'op': 'replace', 'path': '/spec/maxReplicas', 'value': ROLLBACK_REPLICAS}]
+            if old['maxReplicas'] < ROLLBACK_REPLICAS
+            else []
+        ),
         {'op': 'replace', 'path': '/spec/minReplicas', 'value': ROLLBACK_REPLICAS},
         {'op': 'replace', 'path': '/spec/metrics', 'value': restored},
     ]
@@ -497,7 +504,17 @@ def batch_queries(namespace):
     sel = '{namespace="' + namespace + '"}'
     return {
         'oldest_age': f'max(omi_batch_pipeline_oldest_age_seconds{sel})',
+        # Prometheus max ignores NaNs when another priority has a finite age.
+        # Count them separately so one saturated priority cannot look healthy.
+        'age_incomplete': (
+            f'(count(omi_batch_pipeline_oldest_age_seconds{sel} != '
+            f'omi_batch_pipeline_oldest_age_seconds{sel}) or vector(0))'
+        ),
         'retry_age': f'max(omi_batch_pipeline_retry_age_seconds{sel})',
+        'retry_incomplete': (
+            f'(count(omi_batch_pipeline_retry_age_seconds{sel} != '
+            f'omi_batch_pipeline_retry_age_seconds{sel}) or vector(0))'
+        ),
         'freshness': f'max(time() - omi_batch_pipeline_metrics_refreshed_at_seconds{sel})',
         'scrape_age': f'max(time() - timestamp(omi_batch_pipeline_metrics_refreshed_at_seconds{sel}))',
     }
@@ -507,8 +524,13 @@ def evaluate_batch(values):
     # No invented projection/custody/speech metrics: worker queue age is a proxy only.
     unknown = ['new_projection_obligations_unavailable', 'audio_custody_unavailable', 'proven_speech_loss_unavailable']
     blind = any(not finite(values.get(k)) for k in batch_queries('unused'))
-    blind = blind or values.get('freshness', 0) > 120 or values.get('scrape_age', 0) > 120
-    trips = [] if blind else (['uncommitted_job_age_over_30m'] if values['oldest_age'] > 1800 else [])
+    fresh = all(finite(values.get(k)) and values[k] <= 120 for k in ('freshness', 'scrape_age'))
+    blind = blind or not fresh
+    blind = blind or values.get('age_incomplete', 0) > 0 or values.get('retry_incomplete', 0) > 0
+    # A missing priority cannot erase a fresh, positively measured breach in
+    # another priority. Keep metrics_blind alongside that known TRIP.
+    late = finite(values.get('oldest_age')) and values['oldest_age'] > 1800
+    trips = ['uncommitted_job_age_over_30m'] if fresh and late else []
     return {
         'verdict': 'TRIP' if trips else 'BLIND' if blind else 'PARTIAL',
         'trips': trips,
@@ -584,9 +606,15 @@ def log(event, **fields):
             return [safe(v) for v in value]
         return value
 
-    severity = logging.ERROR if fields.get('verdict') in {'TRIP', 'BLIND'} or event.endswith('error') else logging.INFO
+    unsafe = fields.get('verdict') in {'TRIP', 'BLIND'} or event.endswith('error')
+    # A bounded Cloud Logging counter consumes this boolean. Keep the signal on
+    # batch observer trips too: their evidence intentionally does not own the
+    # Parakeet Job's exit code. Dry-run readings must never notify humans.
+    page_signal = unsafe and not fields.get('dry_run', False) and os.environ.get('DRY_RUN', 'false').lower() != 'true'
+    severity = logging.ERROR if unsafe else logging.INFO
     logging.getLogger('incluster-guards').log(
-        severity, json.dumps(safe({'event': event, **fields}), allow_nan=False, sort_keys=True)
+        severity,
+        json.dumps(safe({'event': event, **fields, 'page_signal': page_signal}), allow_nan=False, sort_keys=True),
     )
 
 
@@ -712,7 +740,7 @@ def run(client, dry_run, now=None):
     # Batch evaluation is independent of a missing dev HPA or Parakeet data failure.
     batch_values = client.sample(batch_queries(client.namespace))
     batch = evaluate_batch(batch_values)
-    log('batch_safety', **batch, values=batch_values, cloud_run_rollback='disabled')
+    log('batch_safety', **batch, values=batch_values, cloud_run_rollback='disabled', dry_run=dry_run)
     hpa = None
     values = {}
     schedule = None

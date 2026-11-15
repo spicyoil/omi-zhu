@@ -6,7 +6,8 @@ This repository is a personal fork of [BasedHardware/omi](https://github.com/Bas
 
 - Android prod application id is `com.friend.ios.arm`, so this build installs beside the store app (`com.friend.ios`). The launcher label is **Omi Zhu**.
 - The production web auth callback scheme is `omi-arm` (`AppEnvironmentProfile.production`, so the redirect is `omi-arm://auth/callback`). The prod Android intent filter registers that scheme. iOS still reads `AUTH_CALLBACK_SCHEME` from the Xcode config; `app/ios/Flutter/Base.xcconfig` defaults to `omi`, so an iOS build that should receive the callback needs that setting set to `omi-arm`.
-- Offline recordings upload to your own server, not to Omi. `uploadLocalFilesV2` (`/v2/sync-local-files`) is hard-disabled. There is no fallback to Omi's upload.
+- Offline recordings (pendant, SD card, sealed WAL files) upload to your own server, not to Omi. The phone's upload drain is still upstream's seal/custody pipeline. Its two send sites call `ArmOfflineUploader` instead of `SyncUploadGate` / `uploadLocalFilesV2`. `uploadLocalFilesV2` (`POST /v2/sync-local-files`) and `fetchSyncJobStatus` (`GET /v2/sync-local-files/{id}`) throw if anything else calls them. There is no fallback to Omi's upload.
+- A row left `uploaded` by an older build is not resolved against Omi. The job poller is told the Omi job is missing, the new reconciler returns the file to `miss`, and the ARM drain uploads it. The phone copy is deleted only after sha256 confirmation, not when Omi would have marked the job complete.
 - A recording is marked synced, and its copy is deleted from the phone, only after the server responds HTTP 200 with `stored: true` and a sha256 that matches the hash computed on the phone. Anything else stays on the phone and is retried on the next sync.
 - Custom STT no longer disables offline auto-sync, and the custom-STT sync confirmation is skipped, because the audio does not go to Omi.
 - Crashlytics mapping upload is disabled for this side-by-side build. Native libraries are stored compressed in the APK.
@@ -44,4 +45,19 @@ git checkout zhu
 git merge upstream/main
 ```
 
-Resolve conflicts on `zhu` so the upstream change and this fork both remain: application id `com.friend.ios.arm`, label Omi Zhu, `omi-arm` auth callback, and offline uploads only to your server after a matching sha256 confirmation. Push `zhu` only.
+Resolve conflicts on `zhu` so the upstream change and this fork both remain: application id `com.friend.ios.arm`, label Omi Zhu, `omi-arm` auth callback, and offline uploads only to your server after a matching sha256 confirmation. Re-apply the redirect on the current seal/upload drain (`LocalWalSyncImpl` batch and single-WAL sends). Do not restore the pre-seal upload code. Push `zhu` only. Fork `main` may be fast-forwarded to upstream `main` and pushed; do not merge `zhu` into it.
+
+## Merges
+
+### 2026-11-15 — upstream `d1fb900e5bbecdfbd28b395462b67585fa08effa`
+
+Upstream `main` (`fix: seal pendant recordings again... (#25335)`) was 3603 commits ahead of `389a36a274` and fast-forwarded. Fork `main` was fast-forwarded to that commit and pushed.
+
+`zhu` merged it with a merge commit. Git conflicts were only:
+
+- `app/lib/services/wals/local_wal_sync.dart`
+- `app/lib/backend/http/api/conversations.dart`
+
+The new pipeline still seals recordings, batches them, and admits them through `LocalWalSyncImpl`. Pendant, SD, flash, and ring transfers still copy bytes onto the phone and register that phone file with the ledger; they do not upload it themselves. The batch drain and the single-WAL drain now call `ArmOfflineUploader`. A file is marked synced and `_deleteWal` removes the phone copy only when the ARM response is HTTP 200 with `stored: true` and a matching sha256. Unconfirmed files stay `miss` and are retried. Confirmed files are not given an Omi `jobId`, so they never enter the 202 reconciler. Omi transcript coverage and capture-commit receipts no longer mark a phone file synced, because that used to skip upload and later allow deletion. `onRecordingUploadAccepted` is not called from those drains: that callback posts `/v2/sync-capture-end` to Omi, which only means "Omi accepted the audio." Live socket streaming and live capture-end reporting are unchanged and do not send the sealed file bytes.
+
+Auto-merged without dropping the fork: prod `applicationId` `com.friend.ios.arm`, launcher label `Omi Zhu`, compressed native libs, Crashlytics mapping upload disabled, `omi-arm` auth callback, custom STT no longer blocking offline auto-sync, and the custom-STT sync confirmation skipped. App version in `app/pubspec.yaml` after the merge: `1.0.543+992`.
