@@ -23,6 +23,7 @@ import 'package:omi/services/capture/capture_wedge_monitor.dart';
 import 'package:omi/services/services.dart';
 import 'package:omi/services/sync_health_watchdog.dart';
 import 'package:omi/services/wals.dart';
+import 'package:omi/services/wals/bulk_offline_sync_gate.dart';
 import 'package:omi/pages/conversations/recording_blocks.dart';
 import 'package:omi/utils/analytics/registry/events.g.dart';
 import 'package:omi/utils/analytics/registry/typed_events.dart';
@@ -490,20 +491,35 @@ class SyncProvider extends ChangeNotifier implements IWalServiceListener, IWalSy
       // strand on disk until the next network flap. Refused (4xx) WALs keep
       // their persisted refusal clock and are untouched by the reset.
       await phone.resetExhaustedAutoRetries();
+      // Omi Zhu: cache wifi/charging before the first pass. Bulk seal/custody
+      // transfer waits for Wi-Fi or charging; realtime STT is not gated here.
+      // A user retry still uploads files already on the phone.
+      await BulkOfflineSyncGate.instance.refresh(force: true);
       RecordingTransferCoordinator.instance.configure(
         reconcile: _reconcileAdmittedWals,
-        discover: _discoverPendingWals,
+        discover: () async {
+          await BulkOfflineSyncGate.instance.refresh();
+          if (!BulkOfflineSyncGate.instance.allowsAutomaticTransfer) {
+            Logger.debug('SyncProvider: defer device discover (cellular, not charging)');
+            return;
+          }
+          await _discoverPendingWals();
+        },
         refreshPending: () => _refreshWals(_admittedWorkGeneration),
         drain: _drainEligibleWals,
         drainLiveCapture: _drainLiveCaptureWals,
         // Omi Zhu: offline audio goes to the ARM server, so custom STT no longer gates auto upload.
-        autoUploadEnabled: () => SharedPreferencesUtil().autoSyncOfflineRecordings,
+        // Cellular + not charging also defers it so the transfer keep-alive is not held for long.
+        autoUploadEnabled: () =>
+            SharedPreferencesUtil().autoSyncOfflineRecordings &&
+            BulkOfflineSyncGate.instance.allowsAutomaticTransfer,
         connectivityChanges: ConnectivityService().onConnectionChange,
         initiallyConnected: ConnectivityService().isConnected,
         onTransferAdmitted: () => _admittedWorkGeneration = _isDisposed ? -1 : _sessionGeneration,
         onTransferStarted: _keepAlive.acquire,
         onTransferFinished: _keepAlive.release,
         onConnectivityRestored: () async {
+          await BulkOfflineSyncGate.instance.refresh(force: true);
           if (_isCurrent(_admittedWorkGeneration)) await phone.resetExhaustedAutoRetries();
         },
         networkChanges: ConnectivityService().onNetworkChange,

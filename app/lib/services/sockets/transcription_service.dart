@@ -13,6 +13,9 @@ import 'package:omi/env/env.dart';
 import 'package:omi/models/custom_stt_config.dart';
 import 'package:omi/models/stt_provider.dart';
 import 'package:omi/services/on_device/on_device_usage.dart';
+import 'package:omi/services/sockets/arm_realtime_backlog_store.dart';
+import 'package:omi/services/sockets/arm_realtime_stt_provider.dart';
+import 'package:omi/services/sockets/arm_realtime_target.dart';
 import 'package:omi/services/sockets/listen_client_state.dart';
 import 'package:omi/services/sockets/on_device_apple_provider.dart';
 import 'package:omi/services/sockets/on_device_whisper_provider.dart';
@@ -640,6 +643,37 @@ class TranscriptSocketServiceFactory {
 
     // Build URL with query params for raw_binary type
     final effectiveUrl = requestType == SttRequestType.rawBinary ? _buildUrlWithParams(url, params) : url;
+
+    // Omi Zhu: bounded realtime uploads when the custom-STT host matches
+    // ARM_UPLOAD_URL. The post URL stays the custom-STT URL. Auth is the
+    // ARM_UPLOAD_TOKEN dart-define when that define is set. On-device
+    // providers keep their own path. This does not upload sealed WAL files.
+    if (isArmRealtimeSttUrl(effectiveUrl) && config.provider != SttProvider.onDeviceWhisper) {
+      return PurePollingSocket(
+        config: AudioPollingConfig(
+          bufferDuration: const Duration(seconds: 5),
+          minBufferSizeBytes: 1, // opus frames are tiny; seal on the timer or the 30s cap
+          serviceId: 'ArmRealtime',
+          transcoder: transcoder,
+          useBoundedBatchQueue: true,
+          maxBatchDuration: const Duration(seconds: 30),
+          maxLiveMemoryDuration: const Duration(minutes: 2),
+          maxDiskBacklogDuration: const Duration(hours: 24),
+          maxDiskBacklogBytes: 500 * 1024 * 1024,
+        ),
+        backlogStore: ArmRealtimeBacklogStore(),
+        sttProvider: ArmRealtimeSttProvider(
+          apiUrl: effectiveUrl,
+          schema: config.schema,
+          sourceCodec: codec,
+          sampleRate: sampleRate,
+          defaultHeaders: armRealtimeHeaders(headers),
+          defaultFields: requestType == SttRequestType.rawBinary ? {} : params,
+          audioFieldName: audioFieldName,
+          wavTranscoder: transcoder,
+        ),
+      );
+    }
 
     // Special handling for On-Device Whisper
     if (config.provider == SttProvider.onDeviceWhisper) {
