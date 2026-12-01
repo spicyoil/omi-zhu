@@ -14,6 +14,38 @@ def _desc(field):
 BATCH_PIPELINE_INDEX_REQUIREMENTS = (
     *(
         FirestoreIndexRequirement(
+            f'{stage}_batch_projection_outbox_due',
+            f'batch_pipeline_{stage}_results',
+            'COLLECTION',
+            tuple(_asc(field) for field in ('projection_outbox_kind', 'projection_outbox_due_at', '__name__')),
+        )
+        for stage in ('prod', 'dev')
+    ),
+    *(
+        FirestoreIndexRequirement(
+            f'{stage}_batch_protected_{"ready" if ready else "retry"}',
+            f'batch_pipeline_{stage}_jobs',
+            'COLLECTION',
+            (_asc('state'), _asc('compute_decision.outcome'))
+            + ((_asc('owner_key'), _asc('priority')) if ready else ())
+            + (_desc('capture_at'), _desc('segment_id'), _desc('__name__')),
+        )
+        for stage in ('prod', 'dev')
+        for ready in (False, True)
+    ),
+    *(
+        FirestoreIndexRequirement(
+            f'{stage}_batch_projection_followup_due',
+            f'batch_pipeline_{stage}_results',
+            'COLLECTION',
+            tuple(
+                _asc(field) for field in ('projection_state', 'projection_followup_due_at', 'committed_at', '__name__')
+            ),
+        )
+        for stage in ('prod', 'dev')
+    ),
+    *(
+        FirestoreIndexRequirement(
             f'{stage}_batch_allowance_owners',
             f'batch_pipeline_{stage}_allowance_holds',
             'COLLECTION',
@@ -284,6 +316,17 @@ BATCH_PIPELINE_INDEX_REQUIREMENTS = (
         'batch_pipeline_prod_jobs',
         'COLLECTION',
         (_asc('recovery_state'), _asc('enqueued_at'), _asc('__name__')),
+    ),
+    # GPU-capacity overflow pump (SCA-5986): stamped, never-offered ready units, oldest first.
+    # Only stamped units carry ``overflow_due_at``, so the index holds nothing else.
+    *(
+        FirestoreIndexRequirement(
+            f'{stage}_batch_overflow_aged_ready',
+            f'batch_pipeline_{stage}_jobs',
+            'COLLECTION',
+            (_asc('state'), _asc('compute_decision.outcome'), _asc('overflow_due_at'), _asc('__name__')),
+        )
+        for stage in ('prod', 'dev')
     ),
     # Ready split: runnable (unattempted/allowed) ordered by acceptance, and
     # parked holds ordered by the refusal clock. Two stocks, two composites,

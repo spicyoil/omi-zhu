@@ -66,3 +66,16 @@ The new pipeline still seals recordings, batches them, and admits them through `
 Auto-merged without dropping the fork: prod `applicationId` `com.friend.ios.arm`, launcher label `Omi Zhu`, compressed native libs, Crashlytics mapping upload disabled, `omi-arm` auth callback, custom STT no longer blocking offline auto-sync, and the custom-STT sync confirmation skipped. App version in `app/pubspec.yaml` after the merge: `1.0.543+992`.
 
 The two realtime fixes (`71f211e7`, bounded uploads; `e3c26a7b`, disk backlog) were written against the pre-seal polling loop and did not apply onto this tree. They were re-implemented on the current `PurePollingSocket`, `TranscriptSocketServiceFactory`, and `SyncProvider` without restoring the old upload path. `LocalWalSyncImpl` still sends sealed files only through `ArmOfflineUploader`. `uploadLocalFilesV2` and `fetchSyncJobStatus` still throw. Live socket streaming to Omi is unchanged.
+
+### 2026-12-01 — upstream `ec271251366b710cf3b3e97736321d508f06057f`
+
+Upstream `main` (`Batch vendor overflow... (#26816)`) was 4942 commits ahead of `d1fb900e5b`. Fork `main` fast-forwarded to that commit and was pushed.
+
+`zhu` merged it with a merge commit. Git conflicts were only:
+
+- `app/lib/services/wals/local_wal_sync.dart`
+- `app/lib/services/wals/capture_committed_custody.dart`
+
+The phone drain is still upstream's seal/custody pipeline, including clock-recovery budget, refusal reservation, mobile-batch holds, and the receipt-wait experiment hooks. The two send sites call `ArmOfflineUploader` instead of `SyncUploadGate`. A file is marked synced and `_deleteWal` removes the phone copy only after HTTP 200 with `stored: true` and a matching sha256. Unconfirmed files stay `miss`. Confirmed files are not given an Omi `jobId`. `onRecordingUploadAccepted` is not called from those drains. Omi's sync rate limiter does not skip the ARM drain. Leftover `uploaded` rows are reported missing to the reconciler, so they return to `miss` and upload to ARM. Production does not open Omi's receipts-wait request; a test-injected fetcher still can. Capture-commit audits still run, but they do not mark a phone file synced. Transcript coverage does not release the phone copy either.
+
+The ring pull no longer stays off for custom STT, and it waits for Wi-Fi/Ethernet or charging, same as pendant discover and sealed upload. Bounded realtime STT (`PurePollingSocket`, disk backlog, 30s batches) was untouched by upstream and stayed. `uploadLocalFilesV2` and `fetchSyncJobStatus` still throw. App version in `app/pubspec.yaml` after the merge: `1.0.543+992`.

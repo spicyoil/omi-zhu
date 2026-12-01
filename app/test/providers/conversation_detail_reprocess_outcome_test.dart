@@ -9,8 +9,10 @@ import 'package:omi/backend/http/api/conversations.dart';
 import 'package:omi/backend/preferences.dart';
 import 'package:omi/backend/schema/conversation.dart';
 import 'package:omi/backend/schema/structured.dart';
+import 'package:omi/env/env.dart';
 import 'package:omi/pages/conversation_detail/conversation_detail_provider.dart';
 import 'package:omi/providers/conversation_provider.dart';
+import 'package:omi/providers/transcription_pending_conversations.dart';
 
 import '../helpers/summary_fixtures.dart';
 
@@ -55,11 +57,35 @@ void main() {
       expect(reprocessResultFromResponse(http.Response('not json', 200)), isA<ReprocessFailed>());
     });
 
+    test('200 back in Home step transcribing is the in-window wait, with its copy, receipt or not', () {
+      final waiting = {
+        ...summaryConversation().toJson(),
+        'status': 'processing',
+        'home_step': 'transcribing',
+      };
+      for (final requireSpeakerReceipt in [false, true]) {
+        final result = reprocessResultFromResponse(_json(200, waiting), requireSpeakerReceipt: requireSpeakerReceipt);
+        expect(result, isA<ReprocessTranscriptionPending>());
+        expect(result.conversation!.homeStep, 'transcribing');
+        expect(result.conversation!.status, ConversationStatus.processing);
+      }
+    });
+
     test('409 conversation_processing_in_progress is busy', () {
       final result = reprocessResultFromResponse(_json(409, {
         'detail': {'code': 'conversation_processing_in_progress', 'message': 'Already processing'},
       }));
       expect(result, isA<ReprocessBusy>());
+    });
+
+    test('409 transcription_pending is waiting for transcription, not a failure', () {
+      final result = reprocessResultFromResponse(_json(409, {
+        'detail': {
+          'code': 'transcription_pending',
+          'message': 'Audio is awaiting transcription; summary retry cannot transcribe it',
+        },
+      }));
+      expect(result, isA<ReprocessTranscriptionPending>());
     });
 
     test('409 with a string detail is the app selection failing, not busy', () {
@@ -85,6 +111,84 @@ void main() {
       );
       expect(reprocessResultFromResponse(http.Response('', 500)), isA<ReprocessFailed>());
     });
+
+    test('reprocess retry delay follows Retry-After and is bounded', () {
+      expect(
+        reprocessRetryDelay(http.Response('', 503, headers: {'retry-after': '30'}), DateTime.now),
+        const Duration(seconds: 10),
+      );
+      expect(
+        reprocessRetryDelay(http.Response('', 503), DateTime.now),
+        const Duration(seconds: 1),
+      );
+    });
+  });
+
+  group('reProcessConversationServer retry contract', () {
+    setUp(() => Env.overrideApiBaseUrl('https://api.test/'));
+    tearDown(Env.clearApiBaseUrlOverrideForTesting);
+
+    final retryable = _json(503, {
+      'detail': {'code': 'conversation_processing_retryable', 'message': 'The conversation was unchanged'},
+    }, headers: {
+      'retry-after': '3'
+    });
+
+    test('typed retryable 503 waits and retries once', () async {
+      var calls = 0;
+      final waits = <Duration>[];
+      final result = await reProcessConversationServer(
+        'conversation-id',
+        send: (_) async {
+          calls++;
+          return calls == 1 ? retryable : _json(200, summaryConversation(overview: 'Retried').toJson());
+        },
+        waitBeforeRetry: (delay) async => waits.add(delay),
+      );
+
+      expect(calls, 2);
+      expect(waits, [const Duration(seconds: 3)]);
+      expect(result, isA<ReprocessSuccess>());
+      expect(result.conversation!.structured.overview, 'Retried');
+    });
+
+    test('a generic 503 is not replayed', () async {
+      var calls = 0;
+      var waits = 0;
+      final result = await reProcessConversationServer(
+        'conversation-id',
+        send: (_) async {
+          calls++;
+          return _json(503, {
+            'detail': {'code': 'provider_unavailable'}
+          });
+        },
+        waitBeforeRetry: (_) async {
+          waits++;
+        },
+      );
+
+      expect(calls, 1);
+      expect(waits, 0);
+      expect(result, isA<ReprocessFailed>());
+      expect((result as ReprocessFailed).statusCode, 503);
+    });
+
+    test('a second typed 503 is returned without another retry', () async {
+      var calls = 0;
+      final result = await reProcessConversationServer(
+        'conversation-id',
+        send: (_) async {
+          calls++;
+          return retryable;
+        },
+        waitBeforeRetry: (_) async {},
+      );
+
+      expect(calls, 2);
+      expect(result, isA<ReprocessFailed>());
+      expect((result as ReprocessFailed).statusCode, 503);
+    });
   });
 
   group('reprocessConversation outcome', () {
@@ -105,6 +209,60 @@ void main() {
       expect(provider.summaryFailure!.kind, SummaryFailureKind.busy);
       expect(provider.summaryFailure!.conversationId, 'conv-summary');
       expect(provider.loadingReprocessConversation, isFalse);
+    });
+
+    test('409 transcription_pending is a waiting status, not an error, and marks the conversation', () async {
+      TranscriptionPendingConversations.reset();
+      addTearDown(TranscriptionPendingConversations.reset);
+      final errors = <String>[];
+      final infos = <String>[];
+      final provider = summaryProvider(
+        summaryConversation(),
+        reprocess: (id, {appId, requireSpeakerReceipt = false, forceOmi = false}) async =>
+            const ReprocessTranscriptionPending(),
+      );
+      addTearDown(provider.dispose);
+      provider.addListener(() {
+        if (provider.error case final e?) errors.add(e);
+        if (provider.info case final i?) infos.add(i);
+      });
+      final ok = await provider.reprocessConversation();
+      expect(ok, isFalse);
+      expect(provider.summaryFailure!.kind, SummaryFailureKind.transcriptionPending);
+      expect(provider.loadingReprocessConversation, isFalse);
+      expect(TranscriptionPendingConversations.contains('conv-summary'), isTrue);
+      expect(errors, isNot(contains('REPROCESS_FAILED')));
+      expect(infos, contains('REPROCESS_TRANSCRIPTION_PENDING'));
+    });
+
+    test('a 200 in-window wait applies the server copy and is a waiting status, not an error', () async {
+      TranscriptionPendingConversations.reset();
+      addTearDown(TranscriptionPendingConversations.reset);
+      final errors = <String>[];
+      final infos = <String>[];
+      final waiting = ServerConversation.fromJson({
+        ...summaryConversation().toJson(),
+        'status': 'processing',
+        'home_step': 'transcribing',
+      });
+      final provider = summaryProvider(
+        summaryConversation(),
+        reprocess: (id, {appId, requireSpeakerReceipt = false, forceOmi = false}) async =>
+            ReprocessTranscriptionPending(waiting),
+      );
+      addTearDown(provider.dispose);
+      provider.addListener(() {
+        if (provider.error case final e?) errors.add(e);
+        if (provider.info case final i?) infos.add(i);
+      });
+      final ok = await provider.reprocessConversation();
+      expect(ok, isFalse);
+      expect(provider.conversation.status, ConversationStatus.processing);
+      expect(provider.conversation.homeStep, 'transcribing');
+      expect(provider.summaryFailure!.kind, SummaryFailureKind.transcriptionPending);
+      expect(TranscriptionPendingConversations.contains('conv-summary'), isFalse);
+      expect(errors, isNot(contains('REPROCESS_FAILED')));
+      expect(infos, contains('REPROCESS_TRANSCRIPTION_PENDING'));
     });
 
     test('429 becomes the rate-limit failure', () async {
