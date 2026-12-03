@@ -335,7 +335,7 @@ class NativeBleTransport extends DeviceTransport implements CaptureSubscriptionE
   @override
   Future<void> writeCharacteristic(String serviceUuid, String characteristicUuid, List<int> data) async {
     if (!_hasCharacteristic(serviceUuid, characteristicUuid)) {
-      Logger.debug('[NativeBleTransport] writeCharacteristic skipped: $characteristicUuid not available');
+      Logger.warning('[NativeBleTransport] writeCharacteristic skipped: $characteristicUuid not available');
       return;
     }
     try {

@@ -485,7 +485,13 @@ class OmiBleManager private constructor(private val application: Application) {
             return
         }
 
-        val writeType = if (characteristic.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE != 0) {
+        // Firmware haptic char is WRITE-with-response only. Pin DEFAULT so a
+        // mis-reported WRITE_NO_RESPONSE property cannot complete the Dart
+        // Future before the motor-off window, which would collapse pulse gaps.
+        val hapticCharacteristicUuid = "cab1ab96-2ea5-4f4d-bb56-874b72cfc984"
+        val writeType = if (characteristic.uuid.toString().equals(hapticCharacteristicUuid, ignoreCase = true)) {
+            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        } else if (characteristic.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE != 0) {
             BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
         } else {
             BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT

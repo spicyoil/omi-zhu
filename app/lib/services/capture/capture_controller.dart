@@ -5070,7 +5070,71 @@ class CaptureController extends ChangeNotifier
       }
     }
     if (wrote && haptic) {
-      unawaited(_playCaptureMuteFeedback(muted));
+      // Await the pattern so Pause/Resume tail GATT cannot race haptic
+      // writes (especially resume's force reconnect). The mute characteristic
+      // is already written. A timeout cancels leftover pulses and lets the
+      // tail continue.
+      try {
+        await _playCaptureMuteFeedback(muted).timeout(kCaptureMuteHapticFeedbackTimeout);
+      } on TimeoutException {
+        _muteHaptic.cancel();
+        Logger.warning('[mute-haptic] pattern timed out, continuing mute tail');
+        unawaited(DebugLogManager.logEvent('mute_haptic', {'phase': 'timeout'}));
+      }
+    }
+  }
+
+  void _logMuteHaptic(String message, {Map<String, Object?> extra = const <String, Object?>{}}) {
+    final parts = extra.isEmpty ? '' : ' ${extra.entries.map((e) => '${e.key}=${e.value}').join(' ')}';
+    Logger.info('[mute-haptic] $message$parts');
+    unawaited(DebugLogManager.logEvent('mute_haptic', {'phase': message, ...extra}));
+  }
+
+  Future<CaptureMuteHapticPulseResult> _playMuteHapticPulse(int level) async {
+    final started = Stopwatch()..start();
+    int ackMs() => started.elapsedMilliseconds;
+    try {
+      final current = _recordingDevice;
+      if (current == null) {
+        return CaptureMuteHapticPulseResult.notSent('no-device', ackMs: ackMs());
+      }
+      if (_speakerHaptic != null) {
+        final ok = await _speakerHaptic!(current.id, level);
+        return ok
+            ? CaptureMuteHapticPulseResult.ok(ackMs: ackMs())
+            : CaptureMuteHapticPulseResult.failed('hook', ackMs: ackMs());
+      }
+      final connection = await _ensureDeviceConnection(current.id);
+      if (connection == null) {
+        return CaptureMuteHapticPulseResult.notSent('no-connection', ackMs: ackMs());
+      }
+      final transport = connection.transport;
+      if (transport is! NativeBleTransport) {
+        return CaptureMuteHapticPulseResult.failed('unsupported-transport', ackMs: ackMs());
+      }
+      if (!transport.hasCharacteristic(speakerDataStreamServiceUuid, speakerDataStreamCharacteristicUuid)) {
+        return CaptureMuteHapticPulseResult.notSent('missing-characteristic', ackMs: ackMs());
+      }
+      await transport.writeCharacteristic(
+        speakerDataStreamServiceUuid,
+        speakerDataStreamCharacteristicUuid,
+        [level & 0xFF],
+      );
+      return CaptureMuteHapticPulseResult.ok(ackMs: ackMs());
+    } on TimeoutException {
+      return CaptureMuteHapticPulseResult.failed('timeout', ackMs: ackMs());
+    } catch (e) {
+      final msg = e.toString().toLowerCase();
+      final retryable = msg.contains('not available') ||
+          msg.contains('not found') ||
+          msg.contains('busy') ||
+          msg.contains('rejected') ||
+          msg.contains('not connected') ||
+          msg.contains('no-connection');
+      final reason = retryable ? 'not-sent:${e.runtimeType}' : 'error:${e.runtimeType}';
+      return retryable
+          ? CaptureMuteHapticPulseResult.notSent(reason, ackMs: ackMs())
+          : CaptureMuteHapticPulseResult.failed(reason, ackMs: ackMs());
     }
   }
 
@@ -5078,15 +5142,8 @@ class CaptureController extends ChangeNotifier
     try {
       await _muteHaptic.play(
         muted: muted,
-        playPulse: (level) async {
-          try {
-            final current = _recordingDevice;
-            if (current == null) return false;
-            return await _playSpeakerHaptic(current.id, level);
-          } catch (_) {
-            return false;
-          }
-        },
+        playPulse: _playMuteHapticPulse,
+        log: _logMuteHaptic,
       );
     } catch (_) {
       // Feedback must never fail a confirmed mute write.
