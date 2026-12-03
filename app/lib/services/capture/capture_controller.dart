@@ -6,6 +6,7 @@
 // device/account switches were the recurring capture-corruption incidents. The
 // ownership reducer lives in capture_coordinator.dart; this controller executes
 // (OWNERSHIP.md).
+import 'package:omi/services/capture/capture_mute_haptic.dart';
 import 'package:omi/services/capture/capture_speaker_assignment.dart';
 import 'package:omi/models/voice_question_result.dart';
 import 'package:omi/services/capture/live_held_audio_state.dart';
@@ -203,6 +204,7 @@ class CaptureController extends ChangeNotifier
   final SharedPreferencesUtil _preferences;
   final IMicRecorderService? _phoneMicBatchRecorder;
   final Future<bool> Function(String deviceId, int level)? _speakerHaptic;
+  final CaptureMuteHaptic _muteHaptic = CaptureMuteHaptic();
   final Future<CreateConversationResponse?> Function()? _processInProgressConversationOverride;
   final Future<InProgressProcessOutcome> Function()? _processInProgressOutcomeOverride;
   final InProgressConversationRequestSender? _processRequestSender;
@@ -5052,17 +5054,42 @@ class CaptureController extends ChangeNotifier
     return null;
   }
 
-  Future<void> _writeDeviceMute(bool muted) async {
+  Future<void> _writeDeviceMute(bool muted, {bool haptic = true}) async {
     final device = _recordingDevice;
     if (device == null) return;
+    var wrote = false;
     if (_deviceMuteWriter != null) {
       await _deviceMuteWriter!(device.id, muted);
-      return;
+      wrote = true;
+    } else {
+      final connection = await _ensureDeviceConnection(device.id);
+      if (connection == null) throw StateError('Capture connection unavailable');
+      if (connection is OmiDeviceConnection) {
+        await connection.setCaptureMuted(muted);
+        wrote = true;
+      }
     }
-    final connection = await _ensureDeviceConnection(device.id);
-    if (connection == null) throw StateError('Capture connection unavailable');
-    if (connection is OmiDeviceConnection) {
-      await connection.setCaptureMuted(muted);
+    if (wrote && haptic) {
+      unawaited(_playCaptureMuteFeedback(muted));
+    }
+  }
+
+  Future<void> _playCaptureMuteFeedback(bool muted) async {
+    try {
+      await _muteHaptic.play(
+        muted: muted,
+        playPulse: (level) async {
+          try {
+            final current = _recordingDevice;
+            if (current == null) return false;
+            return await _playSpeakerHaptic(current.id, level);
+          } catch (_) {
+            return false;
+          }
+        },
+      );
+    } catch (_) {
+      // Feedback must never fail a confirmed mute write.
     }
   }
 
@@ -5216,7 +5243,7 @@ class CaptureController extends ChangeNotifier
             ),
           StopDeviceSessionStage() => _stopDeviceSessionBody(cleanDevice: stage.cleanDevice),
           SilencePauseMarkerStage() => _preferences.saveBool(_silencePausedKey, stage.paused),
-          PersistDeviceMuteStage() => _writeDeviceMute(stage.muted),
+          PersistDeviceMuteStage() => _writeDeviceMute(stage.muted, haptic: stage.haptic),
           PauseDeviceTailStage() => _pauseDeviceTailBody(),
           ResumeDeviceTailStage() => _resumeDeviceTailBody(),
           SuspendPendantStage() => _suspendPendantBody(reason: stage.reason, wasPaused: stage.wasPaused),

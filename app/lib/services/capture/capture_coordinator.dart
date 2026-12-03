@@ -995,8 +995,12 @@ class StopDeviceSessionStage extends CaptureStage {
 /// Confirm a user-requested pendant mute before changing the local policy.
 /// Automatic uplink silence must not persist a hardware mute.
 class PersistDeviceMuteStage extends CaptureStage {
-  const PersistDeviceMuteStage(this.muted);
+  const PersistDeviceMuteStage(this.muted, {this.haptic = true});
   final bool muted;
+
+  /// False for reconnect restore and superseded-intent realignment so those
+  /// writes do not feel like a fresh user mute/unmute.
+  final bool haptic;
 }
 
 /// Post-mute tail of `pauseDeviceRecording`.
@@ -1657,7 +1661,7 @@ class CaptureCoordinator {
                 if (preparedDeviceMute && effectiveMuted != requested) {
                   // Keep the pendant aligned with the winning intent. If
                   // that intent cannot be read, leave the hardware muted.
-                  await _execute(RunStage(PersistDeviceMuteStage(effectiveMuted ?? true)));
+                  await _execute(RunStage(PersistDeviceMuteStage(effectiveMuted ?? true, haptic: false)));
                 }
                 if (effectiveMuted == requested || (requested && effectiveMuted == null)) {
                   continue;
@@ -2663,7 +2667,7 @@ CaptureTransition _reduceDeviceStart(
       // Physical start still flushes/rebinds the WAL and reinstalls ingress.
       // Only the logical recording identity survives; no gap recovery is claimed.
       effects
-        ..add(RunStage(PersistDeviceMuteStage(entry.wasPaused)))
+        ..add(RunStage(PersistDeviceMuteStage(entry.wasPaused, haptic: false)))
         ..add(PolicyWrite(entry.wasPaused, unlessCallActive: true))
         ..add(const RunStage(StartDeviceSessionStage(deviceRequested: true, promptLocation: false, deferForCall: true)))
         ..add(const RunStage(ReconnectObservationStage('reconnect_resumed')));
