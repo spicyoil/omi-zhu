@@ -119,15 +119,16 @@ final class HomeLockedRow extends HomeRow {
   String get key => 'locked_${day.toIso8601String()}';
 }
 
-/// Omi Zhu: a transcript from the owner's own ARM server (useful or review), listed beside the
-/// official conversations under its JST day. It never opens or touches an official conversation.
-final class HomeArmTranscriptRow extends HomeRow {
-  const HomeArmTranscriptRow(this.group);
+/// Omi Zhu: a conversation from the owner's own ARM server (grouped useful/review segments), listed
+/// beside the official conversations under its JST day. It never opens or touches an official
+/// conversation.
+final class HomeArmConversationRow extends HomeRow {
+  const HomeArmConversationRow(this.conversation);
 
-  final ArmTranscriptGroup group;
+  final ArmConversation conversation;
 
   @override
-  String get key => 'arm_${group.id}';
+  String get key => 'arm_${conversation.id}';
 }
 
 @immutable
@@ -167,7 +168,7 @@ class HomeInputs {
     this.held = const [],
     this.heldMore = 0,
     this.hiddenIds = const {},
-    this.armTranscripts = const [],
+    this.armConversations = const [],
   });
 
   final DateTime now;
@@ -195,9 +196,9 @@ class HomeInputs {
   /// Conversations being deleted (Undo pending) or otherwise hidden.
   final Set<String> hiddenIds;
 
-  /// Omi Zhu: the owner's ARM transcripts, shown only in the default view. Skip-labeled ones are
-  /// dropped here too, whatever the caller passes.
-  final List<ArmTranscriptGroup> armTranscripts;
+  /// Omi Zhu: the owner's ARM conversations, shown only in the default view. One with no useful or
+  /// review member (only skip) is dropped here too, whatever the caller passes.
+  final List<ArmConversation> armConversations;
 }
 
 DateTime homeDay(DateTime t) {
@@ -318,9 +319,9 @@ HomeModel buildHome(HomeInputs i) {
           HomeLockedRow(day: day, conversations: conversations, held: held, more: day == moreDay ? i.heldMore : 0));
     }
     final armSeen = <String>{};
-    for (final g in i.armTranscripts) {
-      if ((g.label != 'useful' && g.label != 'review') || !armSeen.add(g.id)) continue;
-      add(g.jstDay, g.start, HomeArmTranscriptRow(g));
+    for (final c in i.armConversations) {
+      if (!c.labels.any((l) => l == 'useful' || l == 'review') || !armSeen.add(c.id)) continue;
+      add(c.jstDay, c.start, HomeArmConversationRow(c));
     }
   }
 

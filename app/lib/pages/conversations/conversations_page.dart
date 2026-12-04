@@ -396,7 +396,7 @@ class _ConversationsPageState extends State<ConversationsPage>
   /// Rebuilds rows whose in-progress state can pass its deadline with nothing else changing.
   Timer? _deadlineTicker;
 
-  /// Omi Zhu: the owner's ARM transcripts, or null when this build has no ARM defines.
+  /// Omi Zhu: the owner's ARM conversations, or null when this build has no ARM defines.
   final ArmTranscriptsStore? _arm = ArmTranscriptsStore.fromEnvironment();
 
   void _onArmChanged() {
@@ -675,7 +675,8 @@ class _ConversationsPageState extends State<ConversationsPage>
           ),
         HomeSavedRow(:final recording) => RecordingListItem(key: ValueKey('rec_${recording.id}'), recording: recording),
         HomeLockedRow() => HomeLockedRowView(key: ValueKey(row.key), row: row),
-        HomeArmTranscriptRow(:final group) => HomeArmTranscriptRowView(key: ValueKey(row.key), group: group),
+        HomeArmConversationRow(:final conversation) =>
+          HomeArmConversationRowView(key: ValueKey(row.key), conversation: conversation, client: _arm?.client),
       };
 
   @override
@@ -815,7 +816,7 @@ class _ConversationsPageState extends State<ConversationsPage>
       held: held,
       heldMore: heldMore,
       hiddenIds: convoProvider.memoriesToDelete.keys.toSet(),
-      armTranscripts: defaultView ? _arm?.groups ?? const [] : const [],
+      armConversations: defaultView ? _arm?.conversations ?? const [] : const [],
     ));
     if (defaultView && _arm != null) {
       final hasMore = convoProvider.hasMoreConversations;
@@ -955,6 +956,8 @@ class _ConversationsPageState extends State<ConversationsPage>
           slivers: [
             // At most one prompt: payment, then device, then voice profile, then Review.
             if (defaultView) const SliverToBoxAdapter(child: HomePromptSlot()),
+            // Omi Zhu: search the owner's ARM conversations (local page; never Omi's search).
+            if (defaultView && _arm != null) SliverToBoxAdapter(child: ArmSearchEntry(client: _arm!.client)),
             // A live capture (or a finish) with nothing else listed yet still opens Today.
             if (!hasListRows && model.days.isNotEmpty) SliverList(delegate: SliverChildListDelegate([...items])),
             if (hasListRows && showTypedStatus && apiPhase != ApiViewPhase.empty)
