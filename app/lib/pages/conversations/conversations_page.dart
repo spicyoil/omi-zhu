@@ -24,6 +24,7 @@ import 'package:omi/backend/schema/phone_call.dart';
 import 'package:omi/models/local_recording.dart';
 import 'package:omi/models/subscription.dart';
 import 'package:omi/pages/activity/activity_page.dart';
+import 'package:omi/pages/arm_transcripts/arm_transcript_views.dart';
 import 'package:omi/pages/conversations/home/home_live_rows.dart';
 import 'package:omi/pages/conversations/home/home_locked_row.dart';
 import 'package:omi/pages/conversations/home/home_model.dart';
@@ -46,6 +47,8 @@ import 'package:omi/providers/phone_call_provider.dart';
 import 'package:omi/providers/review_provider.dart';
 import 'package:omi/providers/usage_provider.dart';
 import 'package:omi/backend/schema/conversation.dart';
+import 'package:omi/services/arm_transcripts/arm_transcripts_client.dart' show armDayKey;
+import 'package:omi/services/arm_transcripts/arm_transcripts_store.dart';
 import 'package:omi/services/capture/empty_recording_notice.dart';
 import 'package:omi/services/capture/optimistic_processing.dart';
 import 'package:omi/services/live_preview/live_preview_controller.dart';
@@ -393,6 +396,30 @@ class _ConversationsPageState extends State<ConversationsPage>
   /// Rebuilds rows whose in-progress state can pass its deadline with nothing else changing.
   Timer? _deadlineTicker;
 
+  /// Omi Zhu: the owner's ARM transcripts, or null when this build has no ARM defines.
+  final ArmTranscriptsStore? _arm = ArmTranscriptsStore.fromEnvironment();
+
+  void _onArmChanged() {
+    if (mounted) setState(() {});
+  }
+
+  /// Reads the ARM days Home has reached: down to the oldest official day listed, or every day
+  /// once the official list has no more pages.
+  void _ensureArmDays(Iterable<ServerConversation> listed, bool hasMore) {
+    final arm = _arm;
+    if (arm == null || !mounted) return;
+    String? oldest;
+    if (hasMore) {
+      DateTime? min;
+      for (final c in listed) {
+        final at = c.startedAt ?? c.createdAt;
+        if (min == null || at.isBefore(min)) min = at;
+      }
+      oldest = armDayKey(homeDay(min ?? clock.now()));
+    }
+    arm.ensureDaysFrom(oldest);
+  }
+
   @override
   void initState() {
     super.initState();
@@ -405,6 +432,8 @@ class _ConversationsPageState extends State<ConversationsPage>
       if (mounted && TickerMode.valuesOf(context).enabled) setState(() {});
     });
     unawaited(_pendingWork.refresh());
+    _arm?.addListener(_onArmChanged);
+    if (widget.requestInitialLoad) unawaited(_arm?.load());
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted) return;
       _v3 = context.read<ConversationsV3Provider?>();
@@ -529,6 +558,8 @@ class _ConversationsPageState extends State<ConversationsPage>
     _v3Watching = false;
     _stopV3Quick();
     _deadlineTicker?.cancel();
+    _arm?.removeListener(_onArmChanged);
+    _arm?.dispose();
     _afterEndPreview?.removeListener(_onPreviewAfterEnd);
     _afterEndPreview = null;
     WidgetsBinding.instance.removeObserver(this);
@@ -548,6 +579,7 @@ class _ConversationsPageState extends State<ConversationsPage>
     _lastLoadMoreRequestKey = null;
     unawaited(_v3?.refresh());
     unawaited(_pendingWork.refresh());
+    unawaited(_arm?.refresh());
     Provider.of<CaptureProvider>(context, listen: false).refreshInProgressConversations();
     await Future.wait([
       convoProvider.getInitialConversations(),
@@ -643,6 +675,7 @@ class _ConversationsPageState extends State<ConversationsPage>
           ),
         HomeSavedRow(:final recording) => RecordingListItem(key: ValueKey('rec_${recording.id}'), recording: recording),
         HomeLockedRow() => HomeLockedRowView(key: ValueKey(row.key), row: row),
+        HomeArmTranscriptRow(:final group) => HomeArmTranscriptRowView(key: ValueKey(row.key), group: group),
       };
 
   @override
@@ -782,7 +815,12 @@ class _ConversationsPageState extends State<ConversationsPage>
       held: held,
       heldMore: heldMore,
       hiddenIds: convoProvider.memoriesToDelete.keys.toSet(),
+      armTranscripts: defaultView ? _arm?.groups ?? const [] : const [],
     ));
+    if (defaultView && _arm != null) {
+      final hasMore = convoProvider.hasMoreConversations;
+      WidgetsBinding.instance.addPostFrameCallback((_) => _ensureArmDays(listedNow, hasMore));
+    }
 
     _announceRowsLeaving(
         model, [...convoProvider.conversations, ...convoProvider.processingConversations], recordings.recordings);

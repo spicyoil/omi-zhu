@@ -18,6 +18,7 @@ import 'package:omi/backend/schema/conversation_v3.dart';
 import 'package:omi/models/local_recording.dart';
 import 'package:omi/models/subscription.dart';
 import 'package:omi/pages/conversations/home_rows.dart' show HomeStep, homeStepOf, isFailedConversation;
+import 'package:omi/services/arm_transcripts/arm_transcripts_client.dart';
 
 /// How long an in-progress state may run before its row says it is taking longer than usual.
 /// Server work has no client timeout; the row only stops claiming that all is well.
@@ -118,6 +119,17 @@ final class HomeLockedRow extends HomeRow {
   String get key => 'locked_${day.toIso8601String()}';
 }
 
+/// Omi Zhu: a transcript from the owner's own ARM server (useful or review), listed beside the
+/// official conversations under its JST day. It never opens or touches an official conversation.
+final class HomeArmTranscriptRow extends HomeRow {
+  const HomeArmTranscriptRow(this.group);
+
+  final ArmTranscriptGroup group;
+
+  @override
+  String get key => 'arm_${group.id}';
+}
+
 @immutable
 class HomeDay {
   const HomeDay(this.date, this.rows);
@@ -155,6 +167,7 @@ class HomeInputs {
     this.held = const [],
     this.heldMore = 0,
     this.hiddenIds = const {},
+    this.armTranscripts = const [],
   });
 
   final DateTime now;
@@ -181,6 +194,10 @@ class HomeInputs {
 
   /// Conversations being deleted (Undo pending) or otherwise hidden.
   final Set<String> hiddenIds;
+
+  /// Omi Zhu: the owner's ARM transcripts, shown only in the default view. Skip-labeled ones are
+  /// dropped here too, whatever the caller passes.
+  final List<ArmTranscriptGroup> armTranscripts;
 }
 
 DateTime homeDay(DateTime t) {
@@ -299,6 +316,11 @@ HomeModel buildHome(HomeInputs i) {
       final newest = starts.isEmpty ? i.now : starts.reduce((a, b) => a.isAfter(b) ? a : b);
       add(day, newest,
           HomeLockedRow(day: day, conversations: conversations, held: held, more: day == moreDay ? i.heldMore : 0));
+    }
+    final armSeen = <String>{};
+    for (final g in i.armTranscripts) {
+      if ((g.label != 'useful' && g.label != 'review') || !armSeen.add(g.id)) continue;
+      add(g.jstDay, g.start, HomeArmTranscriptRow(g));
     }
   }
 
