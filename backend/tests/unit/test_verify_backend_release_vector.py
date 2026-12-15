@@ -496,38 +496,32 @@ def test_dev_firestore_readiness_requires_read_only_credentials_for_the_runtime_
 
 
 def test_static_firestore_index_migration_is_approved_and_main_scoped() -> None:
-    """Static guard: serving-schema writes stay outside backend deployment workflows.
+    """Schema writes remain pinned, confirmed and environment-protected.
 
-    The lane is no longer dispatch-only. #11684/#11731: the manifest fix merged
-    and nothing applied it, so /v3/memories 503'd for ~5h. A merged manifest
-    change now triggers the migration, and the prod GitHub Environment's
-    required reviewer -- not a typed string a push cannot supply -- is what
-    approves it. The typed confirmation is still mandatory on the manual path.
-
-    The lock also left the backend-stack domain: reconciliation is create-only
-    and monotone, so it cannot invalidate a readiness answer, while sharing the
-    group let a `waiting` deploy approval hold schema repair hostage during the
-    same incident.
+    SCA-2225: a pending automatic prod migration blocked the release owner's
+    pinned reconcile for three hours. Push validates locally and reports an
+    owned pending deadline; the explicit release dispatch retains all guards.
+    Development still applies automatically under its shared manual/dev lock.
     """
 
     workflow = BACKEND_DIR.parent / '.github/workflows/gcp_firestore_indexes.yml'
     text = workflow.read_text(encoding='utf-8')
-    resolved_environment = (
-        "${{ github.event_name == 'workflow_dispatch' && github.event.inputs.environment || 'prod' }}"
-    )
+    resolved_environment = "${{ github.event.inputs.environment }}"
 
     assert 'workflow_dispatch:' in text
     assert 'APPLY_FIRESTORE_INDEXES' in text
-    assert 'if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then' in text
-    assert 'elif [[ "$EVENT_NAME" != "push" ]]; then' in text
+    assert 'if [[ "$EVENT_NAME" != "workflow_dispatch" || "$CONFIRMATION" != "APPLY_FIRESTORE_INDEXES" ]]; then' in text
+    assert 'elif [[ "$EVENT_NAME" != "push" ]]; then' not in text
+    assert '\nconcurrency:' not in text
+    assert 'SCHEMA_PENDING source=$GITHUB_SHA owner=release-owner deadline=$deadline' in text
     assert "github.ref == 'refs/heads/main'" in text
     assert "  push:\n    branches: [ \"main\" ]\n    paths:\n      - 'firestore.indexes.json'\n" in text
-    # An empty environment binds no GitHub Environment and bypasses the prod
-    # approval; an unresolved group serializes nothing.
+    # Manual environments are validated before auth; each writer acquires the
+    # exact environment group without locking credential-free push/PR checks.
     assert f'group: firestore-schema-{resolved_environment}' in text
     assert f'environment: {resolved_environment}' in text
     assert 'group: deploy-backend-stack-' not in text
-    assert 'environment: ${{ github.event.inputs.environment }}' not in text
+    assert 'environment: ${{ github.event.inputs.environment }}' in text
     assert 'ref: ${{ github.sha }}' in text
     assert 'git rev-parse HEAD' in text
     assert 'if [[ "$checked_sha" != "$GITHUB_SHA" ]]; then' in text
@@ -628,12 +622,55 @@ def test_static_release_vector_verify_binds_the_workflow_short_sha() -> None:
         text = backend_deploy_contract_text(workflow_name)
         assert 'verify_backend_release_vector.py' in text, f'{workflow_name} must invoke the release-vector verifier'
         # Count verify invocations and the --short-sha wiring; require a 1:1 match.
-        invocations = text.count('verify_backend_release_vector.py')
+        invocations = text.count('verify_backend_release_vector.py') - text.count('--preflight-listen-slot-a')
         wired = text.count('--short-sha "${{ steps.image-tag.outputs.short_sha }}"')
         assert invocations == wired, (
             f'{workflow_name}: {invocations} release-vector verify call(s) but '
             f'{wired} --short-sha wiring(s); each verify must bind the workflow short SHA'
         )
+
+
+def test_prod_all_targets_checks_the_listen_route_before_deployment():
+    action = DEPLOY_BACKEND_STACK_ACTION.read_text()
+    auth = action.index('- name: Set up gcloud')
+    guard = action.index('- name: Verify production all-targets deploy can write Listen slot A')
+    repair = action.index('PREFLIGHT_ARGS+=(--repair-traffic)')
+    assert auth < guard < repair
+    step = action[guard : action.index('    - name:', guard + 1)]
+    assert "inputs.runtime_env == 'prod' && inputs.deploy_targets == 'all'" in step
+    assert 'verify_backend_release_vector.py" --preflight-listen-slot-a' in step
+
+
+@pytest.mark.parametrize('slot_b_serving', [False, True])
+def test_slot_a_preflight_reads_only_the_live_route(monkeypatch, capsys, slot_b_serving):
+    from scripts.listen_canary_routes import SECOND_SLOT
+    from tests.unit.test_listen_canary_routes import snapshot
+
+    route = snapshot()
+    if slot_b_serving:
+        route['pathMatchers'][0]['pathRules'][0]['service'] = SECOND_SLOT
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        return SimpleNamespace(returncode=0, stdout=json.dumps(route))
+
+    monkeypatch.setattr(sys, 'argv', ['verify_backend_release_vector.py', '--preflight-listen-slot-a'])
+    monkeypatch.setattr(verifier.subprocess, 'run', run)
+    assert verifier.main() == int(slot_b_serving)
+    assert calls == [
+        [
+            'gcloud',
+            'compute',
+            'url-maps',
+            'describe',
+            'custom-domains-49a4',
+            '--global',
+            '--project=based-hardware',
+            '--format=json',
+        ]
+    ]
+    assert ('slot B is serving' in capsys.readouterr().err) == slot_b_serving
 
 
 def test_expectation_binds_commit_to_deploy_run_revision_and_image() -> None:
@@ -1862,7 +1899,10 @@ def test_production_cloud_run_only_boundary_smokes_serving_after_promotion():
     assert workflow.index('validate-production-boundary') < workflow.index('  firestore_readiness:')
     assert 'needs: validate-production-boundary' in workflow
     assert 'needs: [validate-production-boundary, firestore_readiness, record_break_glass]' in workflow
-    for forbidden in ('actions/checkout', 'google-github-actions/auth', 'docker build', 'docker push', 'gcloud run'):
+    assert boundary.count('actions/checkout') == 1
+    assert 'ref: ${{ github.workflow_sha }}' in boundary
+    assert 'sparse-checkout: /.github/scripts/verify_backend_deploy_levers.py' in boundary
+    for forbidden in ('google-github-actions/auth', 'docker build', 'docker push', 'gcloud run'):
         assert forbidden not in boundary
 
     snapshot = workflow.index('Capture Cloud Run pre-promotion traffic snapshot')
@@ -1926,7 +1966,12 @@ def test_backend_listen_rollout_wait_can_cover_a_real_rollout():
             text = backend_deploy_contract_text(workflow_name)
         else:
             text = (root / '.github/workflows' / workflow_name).read_text(encoding='utf-8')
-        found = [match for pattern in patterns for match in pattern.findall(text)]
+        if workflow_name == 'gcp_backend_listen_helm.yml':
+            assert 'LISTEN_SERVICE: backend-listen' in text
+            assert 'RELEASE="${LISTEN_RELEASE:-${{ vars.ENV }}-omi-${LISTEN_SERVICE}}"' in text
+            found = re.findall(r'rollout status "deploy/\$RELEASE" --timeout=(\d+)s', text)
+        else:
+            found = [match for pattern in patterns for match in pattern.findall(text)]
         assert found, f'{workflow_name} must wait on the backend-listen rollout'
         for value in found:
             assert int(value) >= required_seconds, (

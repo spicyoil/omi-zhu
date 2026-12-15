@@ -38,6 +38,7 @@ import database.goals as goals_db
 import database.users as users_db
 import database.daily_summaries as daily_summaries_db
 from database._client import db
+from database.conversation_epoch import EpochWriter, bump_conversation_epoch
 from database import conversation_tombstones
 from database.firestore_read_metrics import FirestoreReadSite
 
@@ -96,6 +97,7 @@ from utils.other.from_segments_503 import FromSegments503Route
 from utils.other.from_segments_timing import FromSegmentsTiming, mark_from_segments_persisted
 from utils.other.raise_site import raise_site_of
 from utils.other.request_deadline import (
+    FromSegmentsEnrichmentSaturated,
     RequestDeadlineExceeded,
     await_within_request_deadline,
     from_segments_request_deadline,
@@ -117,7 +119,7 @@ from utils.observability.external_lists import (
 from utils.observability.firestore_request_reads import ReadComponent, read_component
 from utils import external_list_reads as external_lists
 from utils import external_polling_cache as polling_cache
-from utils.developer_item_reads import project_structured_defaults, read_conversation_item
+from utils.developer_item_reads import project_structured_defaults, read_conversation_item, redact_developer_summaries
 from utils.conversations import transcribing_hold
 from config.home import home_transcription_presentation_gate_enabled
 from config.refactor_modes import FROM_SEGMENTS_CONTINUED_PROCESSING_MODE_ENV, serving_for
@@ -152,6 +154,7 @@ from utils.executors import (
     db_executor,
     from_segments_executor,
     ios_from_segments_executor,
+    macos_from_segments_executor,
     postprocess_executor,
     run_blocking,
     start_background_task,
@@ -176,6 +179,12 @@ logger = logging.getLogger(__name__)
 router = APIRouter(route_class=FromSegments503Route)
 FROM_SEGMENTS_CLAIM_STALE_AFTER = timedelta(minutes=15)
 FROM_SEGMENTS_PROCESSING_BUDGET_SECONDS = 300.0
+# These clients retry a keyed upload until it answers 200, so their worker keeps
+# its own budget and its claim after the HTTP wait ends.
+BACKGROUND_FROM_SEGMENTS_EXECUTORS = {
+    'mobile_ios': ios_from_segments_executor,
+    'desktop_macos': macos_from_segments_executor,
+}
 
 _FROM_SEGMENTS_CONVERSATION_NAMESPACE = uuid.UUID('fb2f1f36-3c84-47a4-9c62-b3f6fdb3fd13')
 
@@ -784,13 +793,13 @@ def update_memory(
         )
 
     memory_service = MemoryService(db_client=db)
+    if request.visibility is not None and request.visibility not in ['public', 'private']:
+        raise HTTPException(status_code=422, detail="visibility must be 'public' or 'private'")
     if request.content is not None:
         if not request.content.strip():
             raise HTTPException(status_code=422, detail="content must not be empty")
         memory_service.update_content(uid, memory_id, request.content.strip())
     if request.visibility is not None:
-        if request.visibility not in ['public', 'private']:
-            raise HTTPException(status_code=422, detail="visibility must be 'public' or 'private'")
         try:
             memory_service.update_visibility(uid, memory_id, request.visibility)
         except CanonicalVisibilityRetryError as exc:
@@ -1294,7 +1303,7 @@ def get_developer_daily_summaries(
             raise HTTPException(status_code=503, detail='Daily recap data is temporarily unavailable') from None
         returned_count = len(summaries)
         status = 200
-        return {'summaries': summaries}
+        return {'summaries': redact_developer_summaries(summaries, auth, authorize_memory_external_default_memory_read)}
     finally:
         _audit_developer_read(
             request=request,
@@ -1341,7 +1350,7 @@ def get_developer_daily_summary(
             raise HTTPException(status_code=503, detail='Daily recap data is temporarily unavailable') from None
         status = 200
         returned_count = 1
-        return validated
+        return redact_developer_summaries([validated], auth, authorize_memory_external_default_memory_read)[0]
     finally:
         _audit_developer_read(
             request=request,
@@ -1573,6 +1582,7 @@ def get_conversations(
         budget_kwargs = {'budget': budget} if budget is not None else {}
 
         next_cursor = None
+        offset_advance = None
         if not include_transcript and folder_id is None and starred is None:
             try:
                 conversations, next_cursor = conversation_cards_page_core(
@@ -1601,6 +1611,8 @@ def get_conversations(
                 raise HTTPException(
                     status_code=400, detail="cursor requires include_transcript=false and no folder/starred filter"
                 )
+            # Defined after cached_external_list(..., locals()) so the cache key is unchanged.
+            page: dict = {}
             conversations = conversations_db.get_conversations_without_photos(
                 uid,
                 limit + 1,
@@ -1613,18 +1625,28 @@ def get_conversations(
                 categories=[c.value for c in category_list],
                 folder_id=folder_id,
                 starred=starred,
+                list_route='developer-conversations',
+                cursor_page=page,
                 **budget_kwargs,
             )
-            has_more = len(conversations) > limit
+            over = len(conversations) > limit
+            # A long hidden run can end the read short while more rows remain (page['has_more']).
+            has_more = over or page.get('has_more') is True
+            # `offset` counts storage rows and hidden rows are storage rows, so advance by the rows the
+            # read consumed, not by the rows shown. The lookahead row was consumed but is not returned.
+            storage_rows = page.get('storage_rows')
+            if isinstance(storage_rows, int) and not isinstance(storage_rows, bool):
+                offset_advance = storage_rows - (1 if over else 0)
             conversations = conversations[:limit]
         if budget is not None:
             finish_list_budget(response, budget)
             has_more = has_more or budget.truncated
+        advance = len(conversations) if offset_advance is None else offset_advance
         pagination_headers(
             response,
             limit=limit,
             has_more=has_more,
-            next_offset=offset + len(conversations) if next_cursor is None and conversations else None,
+            next_offset=offset + advance if next_cursor is None and advance > 0 else None,
             next_cursor=next_cursor,
         )
 
@@ -2029,7 +2051,13 @@ def _apply_late_from_segments_context(
         stored_calendar_context = calendar_context.to_storage_dict()
         updates['external_data.calendar_meeting_context'] = stored_calendar_context
 
-    if not updates or not conversations_db.update_conversation(uid, conversation_id, updates):
+    if not updates:
+        return existing_conversation
+    # A live socket times its rollover from the calendar window (SCA-6366).
+    calendar_row = conversation_id if stored_calendar_context is not None else None
+    with bump_conversation_epoch(uid, calendar_row, writer=EpochWriter.CALENDAR_CONTEXT):
+        applied = conversations_db.update_conversation(uid, conversation_id, updates)
+    if not applied:
         return existing_conversation
 
     if 'folder_id' in updates:
@@ -2072,20 +2100,10 @@ def _prepare_conversation_from_segments(
         uid, request.client_session_id
     ):
         return ConversationResponse(id=conversation_id, status='deleted', discarded=True)
-    assembled = developer_segments.assemble_continuation(uid, request, conversation_id)
-    if assembled is None:
-        return ConversationResponse(id=conversation_id, status='processing', discarded=False)
-    prepared = _ingest_conversation_from_segments(uid, assembled, **kwargs)
-    finish = partial(developer_segments.finish_continuation, uid, conversation_id, request.chunk_count)
-    if not callable(prepared):
-        return finish(prepared)
-
-    def finish_processing() -> Steps[ConversationResponse]:
-        result = yield from prepared()
-        yield
-        return finish(result)
-
-    return finish_processing
+    # Chunked continuation uploads are retired and no released client sends them. This is
+    # the refusal the server gave while the continuation mode was off, so a client never
+    # treats a first chunk as the whole recording.
+    raise HTTPException(status_code=409, detail='Continuation uploads are not enabled')
 
 
 def _ingest_conversation_from_segments(
@@ -2104,7 +2122,7 @@ def _ingest_conversation_from_segments(
     if not request.transcript_segments or len(request.transcript_segments) == 0:
         raise HTTPException(status_code=422, detail="transcript_segments cannot be empty")
 
-    if request.chunk_count is None and len(request.transcript_segments) > 500:
+    if len(request.transcript_segments) > 500:
         raise HTTPException(status_code=422, detail="Maximum 500 transcript segments allowed")
 
     # A sent-blank client_session_id must not take the unkeyed create path: these
@@ -2199,7 +2217,7 @@ def _ingest_conversation_from_segments(
             if (
                 existing_conversation.get('status') == ConversationStatus.in_progress
                 and metadata.get('from_segments_client_session_id') == request.client_session_id
-            ) or (stale_claim is not None and client_kind == 'mobile_ios'):
+            ) or (stale_claim is not None and (client_kind in BACKGROUND_FROM_SEGMENTS_EXECUTORS or async_notes)):
                 # The persisted projection is display data. Strip it before
                 # model validation so it cannot block or drive transcript reuse.
                 resumable_conversation = OmiConversation.model_validate(
@@ -2361,7 +2379,7 @@ def _process_validated_from_segments(
     async_notes: bool,
 ) -> Steps[ConversationResponse]:
     require_request_budget()
-    keyed_ios = bool(conversation_id and client_kind == 'mobile_ios')
+    resumable_processing = bool(conversation_id and (client_kind in BACKGROUND_FROM_SEGMENTS_EXECUTORS or async_notes))
     if conversation_id:
         if create_payload is None:
             claim_updates = {'external_data.from_segments_claimed_at': datetime.now(timezone.utc)}
@@ -2372,7 +2390,7 @@ def _process_validated_from_segments(
                     uid, conversation_id, expected_fields=stale_claim, extra_updates=claim_updates
                 )
             if not admitted:
-                if keyed_ios:
+                if resumable_processing:
                     raise retryable_processing_response('from_segments_processing_in_flight')
                 raise HTTPException(status_code=409, detail="Conversation creation already in progress")
             create_conversation_obj.status = ConversationStatus.processing
@@ -2405,7 +2423,7 @@ def _process_validated_from_segments(
     try:
         if conversation_id:
             with lifecycle_service.processing_admission_guard(
-                uid, conversation_id, rollback_on_failure=False, log_errors=not keyed_ios
+                uid, conversation_id, rollback_on_failure=False, log_errors=not resumable_processing
             ):
                 if async_notes:
                     yield
@@ -2418,12 +2436,18 @@ def _process_validated_from_segments(
             conversation = process_conversation(uid, language_code, create_conversation_obj, **process_kwargs)
     except Exception as error:
         budget_cut = isinstance(error, RequestDeadlineExceeded) or raise_site_of(error) == 'request_budget_exhausted'
+        enrichment_saturated = isinstance(error, FromSegmentsEnrichmentSaturated)
         provider_error = None
-        if keyed_ios and not isinstance(error, (HTTPException, RequestDeadlineExceeded)):
+        if resumable_processing and not isinstance(error, (HTTPException, RequestDeadlineExceeded)):
             provider_error = retryable_provider_failure_http_exception(error, route='conversation_processing')
         if conversation_id:
-            retain_claim = budget_cut or (
-                keyed_ios and (provider_error is not None or is_retryable_processing_http_exception(error))
+            retain_claim = (
+                budget_cut
+                or enrichment_saturated
+                or (
+                    resumable_processing
+                    and (provider_error is not None or is_retryable_processing_http_exception(error))
+                )
             )
             if retain_claim:
                 try:
@@ -2434,6 +2458,8 @@ def _process_validated_from_segments(
                 conversations_db.delete_conversation(uid, conversation_id)
         if isinstance(error, RequestDeadlineExceeded):
             raise retryable_processing_response('request_budget_exhausted') from error
+        if enrichment_saturated:
+            raise retryable_processing_response('from_segments_enrichment_saturated') from error
         if provider_error is not None:
             raise provider_error from error
         raise
@@ -2538,7 +2564,7 @@ async def _run_continued_from_segments(
         return error
 
 
-def _run_inline_ios_from_segments(process: Callable[[], Steps[ConversationResponse]]) -> ConversationResponse:
+def _run_background_from_segments(process: Callable[[], Steps[ConversationResponse]]) -> ConversationResponse:
     try:
         return run_inline(_budgeted_from_segments_steps(process))
     except Exception as error:
@@ -2564,8 +2590,11 @@ async def create_conversation_from_segments_user(
     keyed = bool(request.client_session_id or request.sent_blank_client_session_id)
     timing = FromSegmentsTiming(http_request.state.from_segments_started, client_kind, keyed)
     http_request.state.from_segments_timing = timing
-    keyed_ios = keyed and client_kind == 'mobile_ios'
-    async_notes = keyed_ios and serving_for(FROM_SEGMENTS_CONTINUED_PROCESSING_MODE_ENV, uid, default='off')
+    background_executor = BACKGROUND_FROM_SEGMENTS_EXECUTORS.get(client_kind) if keyed else None
+    async_notes = background_executor is not None and serving_for(
+        FROM_SEGMENTS_CONTINUED_PROCESSING_MODE_ENV, uid, default='off'
+    )
+    timing.continued = async_notes
     try:
         prepared = await await_within_request_deadline(
             lambda: run_blocking(
@@ -2574,7 +2603,7 @@ async def create_conversation_from_segments_user(
                 partial(
                     _prepare_conversation_from_segments,
                     uid,
-                    request,
+                    developer_segments.repair_segments(request, client_kind),
                     client_device_id=device_ctx.client_device_id,
                     client_platform=device_ctx.platform,
                     client_kind=client_kind,
@@ -2590,13 +2619,13 @@ async def create_conversation_from_segments_user(
             # After an unkeyed create commits, a retry has no stable identity
             # to reuse. Keep waiting for its response once processing starts.
             return await run_in_threadpool(lambda: run_inline(prepared()))
-        if not keyed_ios:
+        if background_executor is None:
             return await await_within_request_deadline(
                 lambda: run_blocking(from_segments_executor, lambda: run_inline(prepared()))
             )
         if not async_notes:
             return await await_within_request_deadline(
-                lambda: run_blocking(ios_from_segments_executor, _run_inline_ios_from_segments, prepared)
+                lambda: run_blocking(background_executor, _run_background_from_segments, prepared)
             )
 
         require_request_budget()
@@ -2951,7 +2980,7 @@ def create_goal(
     goal_data = {
         'id': f"goal_{uuid.uuid4().hex[:12]}",
         'title': request.title.strip(),
-        'desired_outcome': request.desired_outcome or request.title.strip(),
+        'desired_outcome': (request.desired_outcome or '').strip() or request.title.strip(),
         'why_it_matters': request.why_it_matters,
         'success_criteria': request.success_criteria,
         'horizon_at': request.horizon_at,

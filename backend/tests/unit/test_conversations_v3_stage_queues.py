@@ -11,6 +11,8 @@ import os
 os.environ.setdefault("ENCRYPTION_SECRET", "omi_ZwB2ZNqB2HHpMK6wStk7sTpavJiPTFg7gXUHnc4tFABPU6pZ2c2DKgehtfgi4RZv")
 os.environ.setdefault("OPENAI_API_KEY", "sk-test-not-real")
 
+import asyncio  # noqa: E402
+import json  # noqa: E402
 import re  # noqa: E402
 from datetime import datetime, timedelta, timezone  # noqa: E402
 from pathlib import Path  # noqa: E402
@@ -21,16 +23,34 @@ import httpx  # noqa: E402
 import openai  # noqa: E402
 import pytest  # noqa: E402
 import yaml  # noqa: E402
-from fastapi import HTTPException, Request  # noqa: E402
-from google.api_core.exceptions import NotFound  # noqa: E402
+from fastapi import FastAPI, HTTPException, Request  # noqa: E402
+from google.api_core.exceptions import NotFound, ServiceUnavailable  # noqa: E402
+from google.protobuf.timestamp_pb2 import Timestamp  # noqa: E402
 
-from config import reliability_experiments  # noqa: E402
+from config import reliability_experiments, sync_reprocess  # noqa: E402
 from database import conversations_v3 as store, conversations_v3_leases as leases  # noqa: E402
 from database import conversations_v3_processing as writers  # noqa: E402
+from database.account_deletion_marker import ACCOUNT_DELETION_COLLECTION  # noqa: E402
+from database.conversation_tombstones import COLLECTION as TOMBSTONES  # noqa: E402
+from models.memory_contracts import MemoryExtractionError  # noqa: E402
+from utils.conversations import processing_retry  # noqa: E402
 from routers import conversations_v3_tasks as route  # noqa: E402
 from utils.conversations import finalizer, lifecycle, process_conversation as processor  # noqa: E402
 from utils.conversations.processing_metrics import RETRYABLE_PROCESSING_RESPONSES_TOTAL  # noqa: E402
-from utils.conversations.v3 import created, handoff, memory, policy, service, summary_wake, triggers  # noqa: E402
+from utils.conversations.v3 import (
+    created,
+    handoff,
+    live_tail,
+    memory,
+    pass_budget,
+    policy,
+    service,
+    summary_wake,
+    triggers,
+)  # noqa: E402
+from utils.llm import working_observations  # noqa: E402
+from utils.llm.gateway_error_contract import RETRYABLE_CONVERSATION_PROCESSING_ERROR_CODE  # noqa: E402
+from utils.observability.reasons import RetryReason  # noqa: E402
 from utils.metrics import OMI_FALLBACK_TOTAL  # noqa: E402
 from tests.unit.fixtures.strict_firestore_transaction import StrictFirestore  # noqa: E402
 from tests.unit.test_duplicate_capture_policy import (
@@ -44,6 +64,10 @@ AT = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
 BACKEND = Path(__file__).resolve().parents[2]
 UID = 'synthetic'
 C = ('users', UID, 'conversations', 'c')
+DELETION_MARKERS = [
+    ((ACCOUNT_DELETION_COLLECTION, UID), {'wipe_status': 'pending_deletion'}),
+    (('users', UID, TOMBSTONES, 'c'), {}),
+]
 
 
 def on(monkeypatch):
@@ -101,8 +125,15 @@ def tasks(monkeypatch):
     """Every named task the trigger module creates: (queue, path, name, payload, schedule_at)."""
     seen = []
     missing = set()
+    unavailable = set()
+    attempted = []
+    attempted_ids = []
 
     def enqueue_named_task(queue, url, task_id, payload, *, schedule_at=None, **_):
+        attempted.append((queue, task_id))
+        attempted_ids.append(task_id)
+        if queue in unavailable:
+            raise ServiceUnavailable('Queue temporarily unavailable')
         if queue in missing:
             raise NotFound(f'Queue does not exist: {queue}')
         duplicate = any(row[0] == queue and row[2] == task_id for row in seen)
@@ -112,7 +143,13 @@ def tasks(monkeypatch):
     monkeypatch.setenv('CONVERSATIONS_V3_TASKS_URL', 'https://builder.invalid')
     monkeypatch.delenv('CONVERSATIONS_V3_TASKS_QUEUE', raising=False)
     monkeypatch.setattr(triggers, 'enqueue_named_task', enqueue_named_task)
-    return SimpleNamespace(seen=seen, missing=missing)
+    return SimpleNamespace(
+        seen=seen,
+        missing=missing,
+        unavailable=unavailable,
+        attempted=attempted,
+        attempted_ids=attempted_ids,
+    )
 
 
 @pytest.fixture
@@ -204,8 +241,8 @@ async def test_a_refused_enqueue_runs_the_stage_now_and_is_counted(monkeypatch):
 
 def test_off_a_user_end_wake_is_the_task_it_always_was(monkeypatch, tasks):
     off(monkeypatch)
-    triggers.enqueue(UID, manual_end_id='end-1')
-    triggers.enqueue(UID, native_manual_ready=('c', 3))
+    triggers.enqueue(UID, source='manual_end', manual_end_id='end-1')
+    triggers.enqueue(UID, source='native_ready', native_manual_ready=('c', 3))
     assert [(queue, payload) for queue, _, _, payload, _ in tasks.seen] == [
         ('conversations-v3', {'uid': UID}),
         ('conversations-v3', {'uid': UID, 'trigger': 'native_manual_ready'}),
@@ -214,9 +251,9 @@ def test_off_a_user_end_wake_is_the_task_it_always_was(monkeypatch, tasks):
 
 def test_on_a_user_end_wake_travels_on_the_user_queue(monkeypatch, tasks):
     on(monkeypatch)
-    triggers.enqueue(UID, manual_end_id='end-1')
-    triggers.enqueue(UID, native_manual_ready=('c', 3))
-    triggers.enqueue(UID)
+    triggers.enqueue(UID, source='manual_end', manual_end_id='end-1')
+    triggers.enqueue(UID, source='native_ready', native_manual_ready=('c', 3))
+    triggers.enqueue(UID, source='speech_write')
     assert [(queue, url, payload) for queue, url, _, payload, _ in tasks.seen] == [
         ('conversations-v3-user', triggers.RECONCILE_PATH, {'uid': UID, 'lane': 'user'}),
         (
@@ -233,9 +270,9 @@ def test_on_a_missing_user_queue_sends_the_wake_as_before(monkeypatch, tasks):
     off_names = []
     tasks.missing.add('conversations-v3-user')
     before = fallbacks()
-    triggers.enqueue(UID, manual_end_id='end-1')
+    triggers.enqueue(UID, source='manual_end', manual_end_id='end-1')
     off(monkeypatch)
-    triggers.enqueue(UID, manual_end_id='end-1')
+    triggers.enqueue(UID, source='manual_end', manual_end_id='end-1')
     off_names = [(queue, name, payload) for queue, _, name, payload, _ in tasks.seen]
     assert off_names[0] == off_names[1] == ('conversations-v3', off_names[0][1], {'uid': UID})
     assert fallbacks() == before + 1
@@ -244,21 +281,36 @@ def test_on_a_missing_user_queue_sends_the_wake_as_before(monkeypatch, tasks):
 def test_stage_task_names_change_only_with_the_work(monkeypatch, tasks):
     monkeypatch.setattr(triggers, '_stage_task_id', lambda stage, uid, cid, stamp: f'{stage}-{cid}-{stamp}')
     owed = derived(v3_process_pending=True)
-    assert triggers.enqueue_summary(UID, owed) is True
-    assert triggers.enqueue_summary(UID, owed) is False  # the same hand-off made twice is one task
-    assert triggers.enqueue_summary(UID, {**owed, 'sync_content_revision': 2}) is True
-    assert triggers.enqueue_summary(UID, {**owed, 'v3_process_attempts': 1}) is True
-    assert triggers.enqueue_summary(UID, {**owed, 'v3_process_retry_after': AT}) is True
-    assert triggers.enqueue_memory(UID, 'c', 'a' * 64, 0) is True
-    assert triggers.enqueue_memory(UID, 'c', 'a' * 64, 0) is False
-    assert triggers.enqueue_memory(UID, 'c', 'b' * 64, 0) is True
-    assert triggers.enqueue_memory(UID, 'c', 'a' * 64, 1) is True
+    assert triggers.enqueue_summary(UID, owed, source='summary_handoff') is True
+    assert (
+        triggers.enqueue_summary(UID, owed, source='summary_handoff') is False
+    )  # the same hand-off made twice is one task
+    assert triggers.enqueue_summary(UID, {**owed, 'sync_content_revision': 2}, source='summary_handoff') is True
+    assert triggers.enqueue_summary(UID, {**owed, 'v3_process_attempts': 1}, source='summary_handoff') is True
+    assert triggers.enqueue_summary(UID, {**owed, 'v3_process_retry_after': AT}, source='summary_handoff') is True
     assert {(queue, url) for queue, url, _, _, _ in tasks.seen} == {
         ('conversations-v3-summary', triggers.RECONCILE_PATH),
-        ('conversations-v3-memory', triggers.MEMORY_PATH),
     }
     assert tasks.seen[0][3] == {'uid': UID, 'stage': 'summary', 'cid': 'c'}
-    assert tasks.seen[-1][3] == {'uid': UID, 'cid': 'c'}
+
+
+def test_memory_task_names_coalesce_by_owner_until_dispatch(monkeypatch, tasks):
+    clock = MagicMock()
+    monkeypatch.setattr(triggers, 'datetime', clock)
+    clock.now.return_value = AT
+    assert triggers.enqueue_memory(UID) is True
+    assert triggers.enqueue_memory(UID) is False
+    assert triggers.enqueue_memory('other') is True
+    first, duplicate, other = tasks.seen
+    assert first == duplicate
+    assert first[2] != other[2]
+    assert first[:2] == ('conversations-v3-memory', triggers.MEMORY_PATH)
+    assert first[3] == {'uid': UID}
+    assert AT.timestamp() < first[4] <= AT.timestamp() + 15
+
+    clock.now.return_value = datetime.fromtimestamp(first[4], timezone.utc)
+    assert triggers.enqueue_memory(UID) is True
+    assert tasks.seen[-1][4] == first[4] + 15
 
 
 def test_a_summary_takes_the_queue_of_who_is_waiting_for_it(tasks):
@@ -269,10 +321,12 @@ def test_a_summary_takes_the_queue_of_who_is_waiting_for_it(tasks):
     assert handoff.summary_queue(user_ended=True, rewrite=True) == handoff.USER
     first = derived(id='first', v3_process_pending=True)
     rewrite = derived(id='rewrite', v3_process_pending=True, v3_rewrites=1)
-    triggers.enqueue_summary(UID, first)
-    triggers.enqueue_summary(UID, {**first, 'v3_rewrites': 0})
-    triggers.enqueue_summary(UID, rewrite)
-    triggers.enqueue_summary(UID, {**rewrite, 'id': 'ended', 'manual_end': True}, user_ended=True)
+    triggers.enqueue_summary(UID, first, source='summary_handoff')
+    triggers.enqueue_summary(UID, {**first, 'v3_rewrites': 0}, source='summary_handoff')
+    triggers.enqueue_summary(UID, rewrite, source='summary_handoff')
+    triggers.enqueue_summary(
+        UID, {**rewrite, 'id': 'ended', 'manual_end': True}, source='summary_handoff', user_ended=True
+    )
     assert [(queue, url, payload) for queue, url, _, payload, _ in tasks.seen] == [
         ('conversations-v3-summary', triggers.RECONCILE_PATH, {'uid': UID, 'stage': 'summary', 'cid': 'first'}),
         ('conversations-v3-summary', triggers.RECONCILE_PATH, {'uid': UID, 'stage': 'summary', 'cid': 'first'}),
@@ -283,23 +337,23 @@ def test_a_summary_takes_the_queue_of_who_is_waiting_for_it(tasks):
 
 
 def test_stage_task_names_are_valid_cloud_tasks_ids_and_carry_no_raw_ids(tasks):
-    triggers.enqueue_summary('owner/with:odd chars', derived(id='conversation id', v3_process_pending=True))
-    triggers.enqueue_memory('owner/with:odd chars', 'conversation id', None, 0)
+    triggers.enqueue_summary(
+        'owner/with:odd chars', derived(id='conversation id', v3_process_pending=True), source='summary_handoff'
+    )
+    triggers.enqueue_memory('owner/with:odd chars')
     for _, _, name, _, _ in tasks.seen:
         assert set(name) <= set('abcdefghijklmnopqrstuvwxyz0123456789-') and len(name) < 200
         assert 'owner' not in name and 'conversation id' not in name
 
 
 def test_a_memory_retry_goes_to_the_builder_queue_later(tasks):
-    triggers.enqueue_memory(UID, 'c', 'a' * 64, 0)
-    triggers.enqueue_memory(UID, 'c', 'a' * 64, 0, retry_at=AT + timedelta(minutes=5))
+    retry_at = datetime.now(timezone.utc) + timedelta(minutes=5)
+    triggers.enqueue_memory(UID)
+    triggers.enqueue_memory(UID, retry_at=retry_at)
     first, retry = tasks.seen
-    assert (first[0], first[4]) == ('conversations-v3-memory', None)
-    assert (retry[0], retry[1], retry[4]) == (
-        'conversations-v3',
-        triggers.MEMORY_PATH,
-        int((AT + timedelta(minutes=5)).timestamp()),
-    )
+    assert first[0] == 'conversations-v3-memory'
+    assert retry[:2] == ('conversations-v3', triggers.MEMORY_PATH)
+    assert retry_at.timestamp() < retry[4] <= retry_at.timestamp() + 15
     assert retry[2] != first[2]
 
 
@@ -338,7 +392,7 @@ def drain(monkeypatch, inline, tasks):
 async def test_off_the_grouping_task_writes_every_summary_and_reads_no_memory_marker(monkeypatch, drain):
     off(monkeypatch)
     await service.drain_processing(UID)
-    assert drain.processed == ['auto', 'ended'] and drain.tasks.seen == []
+    assert drain.processed == ['ended', 'auto'] and drain.tasks.seen == []  # the conversation the user ended first
     drain.memory.assert_not_awaited()
     created.deliver.assert_awaited_once_with(UID)
 
@@ -351,8 +405,8 @@ async def test_on_the_grouping_task_enqueues_one_summary_task_per_conversation(m
     assert drain.processed == []
     created_tasks = [(queue, payload['cid']) for queue, _, name, payload, _ in drain.tasks.seen]
     # The user-ended conversation's summary does not wait behind automatic ones: it takes the user queue.
-    assert created_tasks[:2] == [('conversations-v3-summary', 'auto'), ('conversations-v3-user', 'ended')]
-    assert drain.tasks.seen[1][3] == {'uid': UID, 'stage': 'summary', 'cid': 'ended'}
+    assert created_tasks[:2] == [('conversations-v3-user', 'ended'), ('conversations-v3-summary', 'auto')]
+    assert drain.tasks.seen[0][3] == {'uid': UID, 'stage': 'summary', 'cid': 'ended'}
     assert len({name for _, _, name, _, _ in drain.tasks.seen}) == 2  # the second pass repeated both names
     drain.memory.assert_not_awaited()  # no summary was written here, so no marker query is paid here
 
@@ -368,8 +422,8 @@ async def test_on_an_automatic_rewrite_is_handed_to_the_lowest_priority_queue(mo
     await service.drain_processing(UID)
     assert drain.processed == []
     assert [(queue, payload) for queue, _, _, payload, _ in drain.tasks.seen] == [
-        ('conversations-v3-memory', {'uid': UID, 'stage': 'summary', 'cid': 'auto'}),
         ('conversations-v3-user', {'uid': UID, 'stage': 'summary', 'cid': 'ended'}),
+        ('conversations-v3-memory', {'uid': UID, 'stage': 'summary', 'cid': 'auto'}),
     ]
 
 
@@ -400,7 +454,7 @@ async def test_on_a_missing_summary_queue_writes_the_summary_in_the_grouping_tas
     drain.tasks.missing.update({'conversations-v3-summary', 'conversations-v3-user'})
     before = fallbacks()
     await service.drain_processing(UID)
-    assert drain.processed == ['auto', 'ended'] and drain.tasks.seen == []
+    assert drain.processed == ['ended', 'auto'] and drain.tasks.seen == []
     assert fallbacks() == before + 2
     drain.memory.assert_awaited_once_with(UID)  # those passes armed the marker: it is served from here
 
@@ -454,9 +508,9 @@ async def test_a_summary_task_that_could_not_begin_asks_for_a_retry(monkeypatch,
     monkeypatch.setattr(service, '_process_leased', not_now)
     assert await service.run_summary_task(UID, 'auto') == 'deferred'
     drain.memory.assert_not_awaited()
-    with pytest.raises(HTTPException) as raised:
-        await route.reconcile(route.ReconcileRequest(uid=UID, stage='summary', cid='auto'), request_, _retry=0)
-    assert raised.value.status_code == 503
+    response = await route.reconcile(route.ReconcileRequest(uid=UID, stage='summary', cid='auto'), request_, _retry=0)
+    assert response.status_code == 409
+    assert json.loads(response.body) == {'status': 'retry', 'reason': 'locked'}
     await service.drain_processing(UID)  # in the grouping task it is left for the owner's next pass, as before
     assert drain.tasks.seen == []
 
@@ -505,7 +559,7 @@ def test_on_the_sweep_re_creates_the_summary_task_instead_of_waking_the_builder(
     ]
     assert tasks.seen[0][2] == tasks.seen[1][2]
     # The same name the grouping task gave it: a sweep never adds a second task for work already queued.
-    triggers.enqueue_summary(UID, {**raw, 'id': 'auto'})
+    triggers.enqueue_summary(UID, {**raw, 'id': 'auto'}, source='summary_handoff')
     assert tasks.seen[-1][2] == tasks.seen[0][2]
 
 
@@ -517,11 +571,13 @@ def test_on_a_missing_summary_queue_leaves_the_sweep_to_wake_the_builder(monkeyp
     assert fallbacks() == before + 1
 
 
-class SweepQuery:
-    """The sweep's three collection-group scans: only the owed-summary scan returns rows."""
+class SweepQuery(StrictFirestore):
+    """The sweep's collection-group scans."""
 
-    def __init__(self, owed):
-        self.owed, self.field = owed, None
+    def __init__(self, owed, memory_owed=(), *, documents=None):
+        super().__init__(documents)
+        self.query_rows = {'v3_process_pending': owed, writers.MEMORY_PENDING_FIELD: memory_owed}
+        self.field = None
 
     def collection_group(self, name):
         return self
@@ -533,14 +589,17 @@ class SweepQuery:
     def order_by(self, *args):
         return self
 
-    limit = start_after = order_by
+    limit = select = start_after = order_by
 
     def stream(self):
-        return list(self.owed) if self.field == 'v3_process_pending' else []
+        return list(self.query_rows.get(self.field, ()))
 
 
 @pytest.mark.asyncio
-async def test_the_sweep_counts_an_owner_whose_summary_it_re_queued(monkeypatch, inline, tasks):
+@pytest.mark.parametrize(('reclaim', 'retirement_fails'), [('off', False), ('on', False), ('on', True)])
+async def test_the_sweep_counts_an_owner_whose_summary_it_re_queued(
+    monkeypatch, inline, tasks, reclaim, retirement_fails
+):
     def doc(uid, cid, **row):
         path = f'users/{uid}/conversations/{cid}'
         return SimpleNamespace(
@@ -551,13 +610,25 @@ async def test_the_sweep_counts_an_owner_whose_summary_it_re_queued(monkeypatch,
     monkeypatch.setattr(store, 'get_firestore_client', lambda: SweepQuery(owed))
     monkeypatch.setattr(service, 'size_quarantine_filters', lambda: False)
     off(monkeypatch)
+    monkeypatch.setenv('CONVERSATIONS_V3_MULTIPART_WRITES', 'on')
+    monkeypatch.setenv('CONVERSATIONS_V3_MULTIPART_WRITE_COHORT', 'all')
+    monkeypatch.setenv('CONVERSATIONS_V3_MULTIPART_RECLAIM', reclaim)
     reliability_experiments.configure_resolver(lambda key, uid: (key, uid) == (handoff.FLAG, 'staged'))
     woken = []
-    monkeypatch.setattr(service, 'enqueue', woken.append)
+    retirement_calls = []
+    monkeypatch.setattr(service, 'enqueue', lambda uid, **_: woken.append(uid))
+
+    def retire(now):
+        retirement_calls.append(now)
+        if retirement_fails:
+            raise ValueError('invalid retirement checkpoint')
+
+    monkeypatch.setattr(service.transcript_part_retirement, 'sweep_due_parts', retire)
     try:
         assert await service.sweep() == 2  # both owners had work started for them
     finally:
         reliability_experiments.configure_resolver(None)
+    assert len(retirement_calls) == (1 if reclaim == 'on' else 0)
     assert woken == ['plain']  # the builder is woken only for the owner outside the rollout
     assert [(queue, payload['cid']) for queue, _, _, payload, _ in tasks.seen] == [
         ('conversations-v3-summary', 'a'),
@@ -565,10 +636,172 @@ async def test_the_sweep_counts_an_owner_whose_summary_it_re_queued(monkeypatch,
     ]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('as_protobuf', [False, True])
+async def test_sweep_redrives_an_old_memory_marker_with_the_flag_off(monkeypatch, inline, tasks, as_protobuf):
+    now = datetime.now(timezone.utc)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return now
+
+    monkeypatch.setattr(triggers, 'datetime', Clock)
+
+    def doc(cid, age, **updates):
+        path = f'users/{UID}/conversations/{cid}'
+        row = derived(**writers.memory_patch('h1'))
+        updated_at = now - timedelta(minutes=age)
+        if as_protobuf:
+            stamp = Timestamp()
+            stamp.FromDatetime(updated_at)
+            updated_at = stamp
+        return SimpleNamespace(
+            reference=SimpleNamespace(path=path),
+            update_time=updated_at,
+            to_dict=lambda: {**row, **updates},
+        )
+
+    off(monkeypatch)
+    before = redrives('redriven')
+    triggers.enqueue_memory(UID)
+    owed = [
+        doc('old', 20),
+        doc('fresh', 1),
+        doc('rewriting', 20, v3_process_pending=True),
+        doc('claimed', 20, v3_memory_claim_until=now + timedelta(minutes=1)),
+    ]
+    monkeypatch.setattr(store, 'get_firestore_client', lambda: SweepQuery([], owed))
+    await service.sweep()
+    await service.sweep()
+    original, redrive, duplicate = tasks.seen
+    assert redrive[0:2] == ('conversations-v3-memory', triggers.MEMORY_PATH)
+    assert redrive[3] == original[3] == {'uid': UID}
+    assert redrive[2] != original[2] and duplicate[2] == redrive[2]
+    assert redrives('redriven') == before + 1
+
+
+@pytest.mark.asyncio
+async def test_missing_memory_revision_does_not_skip_pending_work(inline, tasks):
+    now = datetime.now(timezone.utc)
+    snapshot = stale_memory_snapshot(now)
+    snapshot.update_time = None
+    await memory.redrive_pending(SweepQuery([], [snapshot]), now)
+    assert tasks.seen[0][3] == {'uid': UID}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('truncated', [False, True])
+async def test_legacy_user_task_reports_bounded_page(monkeypatch, inline, caplog, truncated):
+    def doc(uid, *, recording=False, derived=False, hour=0):
+        return SimpleNamespace(
+            reference=SimpleNamespace(path=f'users/{uid}/conversations/c'),
+            to_dict=lambda: {'created_at': AT + timedelta(hours=hour), 'recording': recording, 'v3_derived': derived},
+        )
+
+    rows = [doc('legacy'), doc('recording'), doc('recording', recording=True, hour=1), doc('derived', derived=True)]
+    if truncated:
+        rows += [rows[-1]] * (10000 - len(rows)) + [doc('sentinel')]
+    query = MagicMock()
+    query.where.return_value = query.select.return_value = query.limit.return_value = query
+    query.stream.return_value = iter(rows)
+    client = SimpleNamespace(collection_group=lambda _: query)
+    monkeypatch.setattr(store, 'get_firestore_client', lambda: client)
+    gauge = MagicMock()
+    monkeypatch.setattr(service.metrics, 'NON_V3', gauge)
+
+    app = FastAPI()
+    app.include_router(route.router)
+    app.dependency_overrides[route.verify_cloud_tasks_oidc] = lambda: 0
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as http:
+        response = await http.post('/v1/conversations-v3/legacy-users')
+    assert response.status_code == 200
+    payload = response.json()
+    query.limit.assert_called_once_with(10001)
+    gauge.set.assert_called_once_with(1)
+    assert payload['active_legacy_users'] == 1
+    assert payload.get('truncated', False) is truncated
+    assert payload.get('lower_bound', False) is truncated
+    assert ('legacy_user_measurement_truncated' in caplog.text) is truncated
+
+
+def redrives(outcome):
+    return memory.metrics.MEMORY_EXTRACTIONS.labels(outcome)._value.get()
+
+
+def stale_memory_snapshot(now, **updates):
+    return SimpleNamespace(
+        reference=SimpleNamespace(path='/'.join(C)),
+        update_time=now - timedelta(minutes=20),
+        to_dict=lambda: derived(**writers.memory_patch('h1'), **updates),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('marker_path, marker', DELETION_MARKERS)
+@pytest.mark.parametrize('rewrite_pending', [False, True])
+async def test_sweep_and_claim_clear_deleting_memory_sources(
+    inline, tasks, strict, marker_path, marker, rewrite_pending
+):
+    now = datetime.now(timezone.utc)
+    strict.rows[C] = derived(**writers.memory_patch('h1'), v3_process_pending=rewrite_pending)
+    strict.rows[marker_path] = marker
+    client = SweepQuery([], [stale_memory_snapshot(now, v3_process_pending=rewrite_pending)], documents=strict.rows)
+
+    await memory.redrive_pending(client, now)
+    assert tasks.attempted == []
+    assert client.rows[C]['v3_memory_pending'] is False
+    assert writers.claim_memory(UID, 'c', firestore_client=strict) is None
+    assert strict.rows[C]['v3_memory_attempts'] == 0
+    assert strict.rows[C]['v3_memory_pending'] is False
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    'metric', ['omi_conversations_v3_stage_handoffs_total', 'omi_conversations_v3_memory_extractions_total']
+    'stage_missing, builder_unavailable, expected_outcome, expected_attempts',
+    [
+        (True, False, 'redrive_fallback', ['conversations-v3-memory', 'conversations-v3']),
+        (True, True, 'redrive_failed', ['conversations-v3-memory', 'conversations-v3']),
+        (False, False, 'redrive_failed', ['conversations-v3-memory']),
+    ],
 )
-@pytest.mark.parametrize('profile', ['cloud_run_gmp_sync.yaml', 'cloud_run_gmp_sidecar.yaml'])
+async def test_redrive_enqueue_failures(
+    inline, tasks, stage_missing, builder_unavailable, expected_outcome, expected_attempts
+):
+    now = datetime.now(timezone.utc)
+    if stage_missing:
+        tasks.missing.add('conversations-v3-memory')
+    else:
+        tasks.unavailable.add('conversations-v3-memory')
+    if builder_unavailable:
+        tasks.unavailable.add('conversations-v3')
+    before = redrives(expected_outcome)
+
+    await memory.redrive_pending(SweepQuery([], [stale_memory_snapshot(now)]), now)
+
+    assert [queue for queue, _ in tasks.attempted] == expected_attempts
+    assert redrives(expected_outcome) == before + 1
+    if expected_outcome == 'redrive_fallback':
+        [(queue, path, task_id, payload, scheduled)] = tasks.seen
+        assert (queue, path, payload) == ('conversations-v3', triggers.MEMORY_PATH, {'uid': UID})
+        assert scheduled >= now.timestamp()
+        assert '-redrive-' in task_id
+        assert tasks.attempted_ids == [task_id, task_id]
+    else:
+        assert tasks.seen == []
+
+
+@pytest.mark.parametrize(
+    'metric',
+    [
+        'omi_conversations_v3_stage_handoffs_total',
+        'omi_conversations_v3_memory_extractions_total',
+        'omi_conversations_v3_memory_busy_total',
+    ],
+)
+@pytest.mark.parametrize(
+    'profile', ['cloud_run_gmp_sync.yaml', 'cloud_run_gmp_sidecar.yaml', 'cloud_run_gmp_backend_sync.yaml']
+)
 def test_the_stage_counters_survive_the_scrape_allow_lists(metric, profile):
     """backend-sync runs the stage tasks and its sidecar keeps named metrics only: a counter missing from the
     list reads as "no series", which looks like nothing handed off and nothing dropped."""
@@ -823,15 +1056,63 @@ def test_the_owner_lock_is_exclusive_released_only_by_its_holder_and_fails_open(
 # ---- the memory stage -----------------------------------------------------------------------------
 
 
+def test_pending_memory_reads_only_memory_metadata(monkeypatch):
+    selected = []
+
+    class Snapshot:
+        id = 'c'
+
+        @staticmethod
+        def to_dict():
+            return {
+                'v3_memory_claim_until': None,
+                'v3_process_pending': False,
+                'v3_memory_hash': 'h1',
+                'v3_memory_attempts': 2,
+                'finalization_engine': 'python',
+                'finalization_owner_epoch': 1,
+            }
+
+    class Query:
+        def where(self, **_):
+            return self
+
+        def select(self, fields):
+            selected.append(tuple(fields))
+            return self
+
+        def limit(self, _page_size):
+            return self
+
+        def stream(self):
+            return [Snapshot()]
+
+    query = Query()
+    monkeypatch.setattr(writers.store, 'user_conversations', lambda *_args: query)
+
+    assert writers.pending_memory(UID, firestore_client=object()) == [('c', 'h1', 2)]
+    assert selected == [
+        (
+            'v3_memory_claim_until',
+            'v3_process_pending',
+            'v3_memory_hash',
+            'v3_memory_attempts',
+            'finalization_engine',
+            'finalization_owner_epoch',
+        )
+    ]
+
+
 @pytest.fixture
 def stage(strict, monkeypatch, inline, tasks):
     extracted, failures, locks = [], [], {}
 
-    def extract(uid, row):
+    def extract(uid, cid, row):
         if failures:
             raise failures.pop(0)
         extracted.append((row['id'], row['sync_content_revision']))
 
+    real_extract = memory._extract
     monkeypatch.setattr(memory, '_extract', extract)
     monkeypatch.setattr(writers, 'acquire_memory_lock', lambda uid, token: locks.setdefault(uid, token) == token)
     monkeypatch.setattr(
@@ -840,13 +1121,87 @@ def stage(strict, monkeypatch, inline, tasks):
     monkeypatch.setattr(
         writers,
         'pending_memory',
-        lambda uid: [
+        lambda uid, **_: [
             (key[-1], row.get('v3_memory_hash'), int(row.get('v3_memory_attempts') or 0))
             for key, row in strict.rows.items()
             if key[2] == 'conversations' and row.get('v3_memory_pending') and not row.get('v3_process_pending')
         ],
     )
-    return SimpleNamespace(extracted=extracted, failures=failures, tasks=tasks, rows=strict.rows, locks=locks)
+    return SimpleNamespace(
+        extracted=extracted, failures=failures, tasks=tasks, rows=strict.rows, locks=locks, real_extract=real_extract
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('marker_path, marker', DELETION_MARKERS)
+async def test_memory_route_rechecks_deletion_after_a_claim(monkeypatch, stage, request_, marker_path, marker):
+    stage.rows[C] = derived(**writers.memory_patch('h1'))
+    claim = writers.claim_memory
+
+    def claim_then_delete(uid, cid):
+        result = claim(uid, cid)
+        stage.rows[marker_path] = marker
+        return result
+
+    extract_memories = MagicMock()
+    monkeypatch.setattr(writers, 'claim_memory', claim_then_delete)
+    monkeypatch.setattr(memory, '_extract', stage.real_extract)
+    monkeypatch.setattr(memory, 'extract_memories', extract_memories)
+
+    assert await route.extract_memory(route.MemoryRequest(uid=UID, cid='c'), request_, _retry=0) == {'outcome': 'done'}
+    extract_memories.assert_not_called()
+    assert stage.rows[C]['v3_memory_pending'] is False
+    assert stage.rows[C]['v3_memory_claim_until'] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('marker_path, marker', DELETION_MARKERS)
+async def test_memory_route_rechecks_deletion_at_model_dispatch(monkeypatch, stage, request_, marker_path, marker):
+    stage.rows[C] = derived(
+        **writers.memory_patch('h1'),
+        created_at=AT,
+        started_at=AT,
+        transcript_segments=[
+            {
+                'text': 'The project review is on Friday and we need to finish the agenda.',
+                'is_user': True,
+                'start': 0,
+                'end': 12,
+            }
+        ],
+    )
+    monkeypatch.setattr(memory, '_extract', stage.real_extract)
+    memory_service = MagicMock()
+    monkeypatch.setattr(processor, 'MemoryService', lambda **_: memory_service)
+    monkeypatch.setattr(processor, '_memory_extraction_client', lambda _: store.get_firestore_client())
+    monkeypatch.setattr(processor, 'serving_for', lambda *args: False)
+    monkeypatch.setattr(processor.l1_admission, 'skip', lambda *args: False)
+    monkeypatch.setattr(processor, '_sweep_owned_writer_mode', lambda uid: None)
+    monkeypatch.setattr(sync_reprocess, 'dedupe_enabled', lambda: False)
+    monkeypatch.setattr(processor.users_db, 'get_user_language_preference', lambda uid: 'en')
+    monkeypatch.setattr(processor.notification_db, 'get_user_time_zone', lambda uid: 'UTC')
+    monkeypatch.setattr(processor, 'get_user_name', lambda uid: 'Test User')
+    monkeypatch.setattr(processor, 'conversation_transcript_and_speaker_map', lambda *args: ('', {}))
+    monkeypatch.setattr(processor, 'rich_roster_inputs', lambda *args: (None, False))
+    monkeypatch.setattr(processor, 'conversation_known_spellings', lambda uid: '')
+    monkeypatch.setattr(processor, '_rejected_memory_examples_for_l1', lambda *args, **kwargs: [])
+
+    model = MagicMock()
+
+    def prepare_model(*args, **kwargs):
+        # The L1 system prompt already exists when the model factory runs.
+        stage.rows[marker_path] = marker
+        return model
+
+    get_llm = MagicMock(side_effect=prepare_model)
+    monkeypatch.setattr(working_observations, 'get_llm', get_llm)
+    before = redrives('fenced')
+    assert await route.extract_memory(route.MemoryRequest(uid=UID, cid='c'), request_, _retry=0) == {'outcome': 'done'}
+    get_llm.assert_called_once()
+    model.invoke.assert_not_called()
+    memory_service.replace_conversation_memories.assert_not_called()
+    assert stage.rows[C]['v3_memory_claim_until'] is None
+    assert redrives('fenced') == before + 1
 
 
 @pytest.mark.asyncio
@@ -869,11 +1224,11 @@ async def test_the_memory_task_skips_while_a_rewrite_is_owed(stage):
 async def test_the_memory_task_is_one_at_a_time_per_owner_and_per_conversation(stage, strict):
     stage.rows[C] = derived(**writers.memory_patch('h1'))
     stage.locks[UID] = 'another task of this owner'
-    assert await memory.run_task(UID, 'c') == 'busy'
+    assert await memory.run_task(UID) == 'lock'
     assert stage.rows[C]['v3_memory_attempts'] == 0  # nothing was claimed
     del stage.locks[UID]
     assert claim(strict) == (1, 'h1')  # another worker has this conversation
-    assert await memory.run_task(UID, 'c') == 'busy'
+    assert await memory.run_task(UID) == 'claim'
     assert stage.extracted == [] and stage.locks == {}
     writers.finish_memory(UID, 'c', 1, 'h1', extracted=False, firestore_client=strict)
     assert await memory.run_task(UID, 'c') == 'done'
@@ -896,8 +1251,8 @@ async def test_a_summary_that_settles_during_an_extraction_gets_its_own(stage, s
     stage.rows[C] = derived(**writers.memory_patch('h1'))
     real = memory._extract
 
-    def rewrite_lands_meanwhile(uid, row):
-        real(uid, row)
+    def rewrite_lands_meanwhile(uid, cid, row):
+        real(uid, cid, row)
         strict.rows[C].update(v3_process_pending=True, sync_content_revision=2)
         settle(strict, memory_hash='h2', revision=2)
 
@@ -922,16 +1277,91 @@ async def test_a_failed_extraction_releases_its_claim_and_raises_for_the_queue_t
 
 
 @pytest.mark.asyncio
-async def test_on_deliver_enqueues_one_memory_task_per_owed_conversation(monkeypatch, stage):
+async def test_a_provider_failure_inside_extraction_keeps_the_memory_owed(monkeypatch, stage):
+    # Inline finalization swallows a strict extractor failure; the stage must not
+    # then finish the marker as extracted and lose this conversation's memories.
+    stage.rows[C] = derived(
+        **writers.memory_patch('h1'),
+        created_at=AT,
+        started_at=AT,
+        transcript_segments=[
+            {
+                'text': 'The project review is on Friday and we need to finish the agenda.',
+                'is_user': True,
+                'start': 0,
+                'end': 12,
+            }
+        ],
+    )
+    monkeypatch.setattr(memory, '_extract', stage.real_extract)
+    memory_service = MagicMock()
+    monkeypatch.setattr(processor, 'MemoryService', lambda **_: memory_service)
+    monkeypatch.setattr(processor, '_memory_extraction_client', lambda _: store.get_firestore_client())
+    monkeypatch.setattr(processor, 'serving_for', lambda *args: False)
+    monkeypatch.setattr(processor.l1_admission, 'skip', lambda *args: False)
+    monkeypatch.setattr(processor, '_sweep_owned_writer_mode', lambda uid: None)
+    monkeypatch.setattr(sync_reprocess, 'dedupe_enabled', lambda: False)
+    monkeypatch.setattr(processor.users_db, 'get_user_language_preference', lambda uid: 'en')
+    monkeypatch.setattr(processor.notification_db, 'get_user_time_zone', lambda uid: 'UTC')
+    monkeypatch.setattr(processor, 'get_user_name', lambda uid: 'Test User')
+    monkeypatch.setattr(processor, 'conversation_transcript_and_speaker_map', lambda *args: ('', {}))
+    monkeypatch.setattr(processor, 'rich_roster_inputs', lambda *args: (None, False))
+    monkeypatch.setattr(processor, 'conversation_known_spellings', lambda uid: '')
+    monkeypatch.setattr(processor, '_rejected_memory_examples_for_l1', lambda *args, **kwargs: [])
+    model = MagicMock()
+    model.invoke.side_effect = TimeoutError('provider timeout')
+    monkeypatch.setattr(working_observations, 'get_llm', lambda *args, **kwargs: model)
+
+    with pytest.raises(MemoryExtractionError) as raised:
+        await memory.run_task(UID, 'c')
+
+    # The provider fault stays on the chain, so the stage route answers its typed retry.
+    assert processing_retry.retryable_provider_failure_class(raised.value) == 'timeout'
+    model.invoke.assert_called_once()
+    memory_service.replace_conversation_memories.assert_not_called()
+    row = stage.rows[C]
+    assert (row['v3_memory_pending'], row['v3_memory_attempts'], row['v3_memory_claim_until']) == (True, 1, None)
+
+
+@pytest.mark.asyncio
+async def test_staged_delivery_enqueues_one_task_that_drains_the_owner(monkeypatch, stage, request_):
     on(monkeypatch)
+    second = (*C[:-1], 'second')
     stage.rows[C] = derived(**writers.memory_patch('h1'))
-    assert await memory.deliver(UID) == 1
-    assert await memory.deliver(UID) == 1  # a refused duplicate name is the same task
+    stage.rows[second] = derived(id='second', **writers.memory_patch('h2'))
+    assert await memory.deliver(UID) == 2
+    [(queue, url, _, payload, _)] = stage.tasks.seen
+    assert (queue, url, payload) == ('conversations-v3-memory', triggers.MEMORY_PATH, {'uid': UID})
     assert stage.extracted == []
-    assert [(queue, url, payload) for queue, url, _, payload, _ in stage.tasks.seen] == [
-        ('conversations-v3-memory', triggers.MEMORY_PATH, {'uid': UID, 'cid': 'c'})
-    ] * 2
-    assert stage.tasks.seen[0][2] == stage.tasks.seen[1][2]
+
+    body = route.MemoryRequest(**payload)
+    assert await route.extract_memory(body, request_, _retry=0) == {'outcome': 'done'}
+    assert await route.extract_memory(body, request_, _retry=1) == {'outcome': 'done'}
+    assert stage.extracted == [('c', 1), ('second', 1)]
+    assert all(not stage.rows[key]['v3_memory_pending'] for key in (C, second))
+
+
+@pytest.mark.asyncio
+async def test_memory_drain_budget_yields_with_remaining_work_owed(monkeypatch, stage, request_):
+    now = 0
+    monkeypatch.setattr(pass_budget, 'monotonic', lambda: now)
+    original = memory._extract
+
+    def extract_then_spend_budget(uid, cid, row):
+        nonlocal now
+        original(uid, cid, row)
+        now += pass_budget.PASS_SECONDS
+
+    monkeypatch.setattr(memory, '_extract', extract_then_spend_budget)
+    second = (*C[:-1], 'second')
+    stage.rows[C] = derived(**writers.memory_patch('h1'))
+    stage.rows[second] = derived(id='second', **writers.memory_patch('h2'))
+    body = route.MemoryRequest(uid=UID)
+    assert (await route.extract_memory(body, request_, _retry=0)).status_code == 409
+    assert stage.locks == {} and stage.rows[second]['v3_memory_pending']
+    monkeypatch.setattr(memory, '_extract', original)
+    assert await route.extract_memory(body, request_, _retry=1) == {'outcome': 'done'}
+    assert stage.extracted == [('c', 1), ('second', 1)]
 
 
 @pytest.mark.asyncio
@@ -961,9 +1391,9 @@ async def test_an_extraction_that_failed_in_the_task_gets_its_own_retry_task(mon
     assert await memory.deliver(UID) == 0
     assert stage.rows[C]['v3_memory_pending'] is True
     [(queue, url, _, payload, schedule_at)] = stage.tasks.seen
-    assert (queue, url, payload) == ('conversations-v3', triggers.MEMORY_PATH, {'uid': UID, 'cid': 'c'})
+    assert (queue, url, payload) == ('conversations-v3', triggers.MEMORY_PATH, {'uid': UID})
     assert schedule_at is not None
-    assert await memory.run_task(UID, 'c') == 'done'  # that task, served whatever the switch says by then
+    assert await memory.run_task(UID) == 'done'  # that task, served whatever the switch says by then
     assert stage.extracted == [('c', 1)]
 
 
@@ -982,9 +1412,9 @@ async def test_a_payload_from_before_the_split_runs_the_whole_pass(monkeypatch, 
     assert await route.reconcile(route.ReconcileRequest(uid='u'), request_, _retry=0) == {'outcome': 'busy'}
     reconcile.assert_awaited_once_with('u', background=True)
     reconcile.reset_mock()
-    with pytest.raises(HTTPException) as raised:
-        await route.reconcile(route.ReconcileRequest(uid='u', trigger='native_manual_ready'), request_, _retry=0)
-    assert raised.value.status_code == 503
+    response = await route.reconcile(route.ReconcileRequest(uid='u', trigger='native_manual_ready'), request_, _retry=0)
+    assert response.status_code == 409
+    assert json.loads(response.body) == {'status': 'retry', 'reason': 'locked'}
     reconcile.assert_awaited_once_with('u')
 
 
@@ -997,9 +1427,9 @@ async def test_the_route_dispatches_a_summary_task_by_stage(monkeypatch, request
     assert await route.reconcile(body, request_, _retry=0) == {'outcome': 'done'}
     summary.assert_awaited_once_with('u', 'c')
     summary.return_value = 'busy'
-    with pytest.raises(HTTPException) as raised:
-        await route.reconcile(body, request_, _retry=1)
-    assert raised.value.status_code == 503
+    response = await route.reconcile(body, request_, _retry=1)
+    assert response.status_code == 409
+    assert json.loads(response.body) == {'status': 'retry', 'reason': 'locked'}
 
 
 @pytest.mark.asyncio
@@ -1010,9 +1440,107 @@ async def test_the_route_runs_a_user_lane_wake_in_the_foreground_and_retries_a_b
     assert await route.reconcile(body, request_, _retry=0) == {'outcome': 'committed'}
     reconcile.assert_awaited_once_with('u', lane='user')
     reconcile.return_value = 'busy'
-    with pytest.raises(HTTPException) as raised:
-        await route.reconcile(body, request_, _retry=1)
-    assert raised.value.status_code == 503
+    response = await route.reconcile(body, request_, _retry=1)
+    assert response.status_code == 409
+    assert json.loads(response.body) == {'status': 'retry', 'reason': 'locked'}
+
+
+@pytest.mark.asyncio
+async def test_reconcile_yields_between_summaries_and_retries_only_remaining_work(monkeypatch, request_, drain):
+    off(monkeypatch)
+    monkeypatch.delenv('CONVERSATIONS_V3_PASS_BUDGET', raising=False)
+    now = 0.0
+    monkeypatch.setattr(pass_budget, 'monotonic', lambda: now)
+    rows = [derived(id=cid, v3_process_pending=True) for cid in ('auto', 'later')]
+    monkeypatch.setattr(service, 'pending_processing', lambda uid: rows.copy())
+    monkeypatch.setattr(service, '_load_processing_row', lambda uid, cid: next(row for row in rows if row['id'] == cid))
+    released = []
+    monkeypatch.setattr(leases, 'release', lambda uid, key, token: released.append(key))
+
+    async def process(uid, row, token):
+        nonlocal now
+        now += 60
+        rows.remove(row)
+
+    async def reconcile(uid, *, background):
+        await service.drain_processing(uid)
+        return 'committed'
+
+    monkeypatch.setattr(service, '_process_leased', process)
+    monkeypatch.setattr(service, 'reconcile', reconcile)
+    body = route.ReconcileRequest(uid=UID)
+    yielded = await route.reconcile(body, request_, _retry=0)
+    assert yielded.status_code == 409 and b'policy_defer' in yielded.body
+    assert [row['id'] for row in rows] == ['later']
+    assert released == ['summary-auto', 'summary-later']
+
+    assert await route.reconcile(body, request_, _retry=1) == {'outcome': 'committed'}
+    assert rows == []
+
+
+@pytest.mark.asyncio
+async def test_summary_budget_yield_refunds_the_attempt_and_the_next_delivery_settles(monkeypatch, request_, strict):
+    off(monkeypatch)
+    monkeypatch.delenv('CONVERSATIONS_V3_PASS_BUDGET', raising=False)
+    row = owed_row()
+    key = ('users', UID, 'conversations', row['id'])
+    strict.rows[key] = {**row, 'v3_process_attempts': 1, 'v3_process_fingerprint': writers.processing_hash(row)}
+    monkeypatch.setattr(live_tail, 'for_conversation', lambda *_: ('', None, None))
+    monkeypatch.setattr(summary_wake, 'publish', lambda *_: None)
+    monkeypatch.setattr(created, 'deliver', AsyncMock())
+    now = 0.0
+    monkeypatch.setattr(pass_budget, 'monotonic', lambda: now)
+
+    def notes(uid, language, conversation, *, persistence_observer, **kwargs):
+        nonlocal now
+        assert strict.rows[key]['v3_process_attempts'] == 2
+        if now == 0.0:
+            now += pass_budget.PASS_SECONDS
+            asyncio.run(service.models.within_notes_admission(AsyncMock()))
+        strict.rows[key]['status'] = 'completed'
+        persistence_observer(True)
+        return SimpleNamespace(status='completed')
+
+    monkeypatch.setattr(processor, 'process_conversation', notes)
+    body = route.ReconcileRequest(uid=UID, stage='summary', cid=row['id'])
+    yielded = await route.reconcile(body, request_, _retry=0)
+    assert yielded.status_code == 409 and b'policy_defer' in yielded.body
+    assert strict.rows[key]['v3_process_pending']
+    assert strict.rows[key]['v3_process_attempts'] == 1
+
+    assert await route.reconcile(body, request_, _retry=1) == {'outcome': 'done'}
+    assert not strict.rows[key]['v3_process_pending']
+    assert not strict.rows[key]['v3_process_failed']
+    assert strict.rows[key]['v3_process_attempts'] == 0
+
+
+@pytest.mark.asyncio
+async def test_provider_wait_is_cancelled_at_budget_before_returning_retry(monkeypatch):
+    monkeypatch.setattr(pass_budget, 'PASS_SECONDS', 0.01)
+    cancelled = asyncio.Event()
+
+    async def stalled():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    with pass_budget.limit(), pytest.raises(pass_budget.PassBudgetSpent):
+        await pass_budget.bound_provider(stalled)
+    assert cancelled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_reconcile_budget_kill_switch_runs_without_a_deadline(monkeypatch, request_):
+    monkeypatch.setenv('CONVERSATIONS_V3_PASS_BUDGET', 'off')
+    monkeypatch.setattr(pass_budget, 'PASS_SECONDS', 0)
+
+    async def reconcile(uid, *, background):
+        pass_budget.checkpoint()
+        return 'committed'
+
+    monkeypatch.setattr(service, 'reconcile', reconcile)
+    assert await route.reconcile(route.ReconcileRequest(uid=UID), request_, _retry=0) == {'outcome': 'committed'}
 
 
 def test_the_route_refuses_a_payload_it_does_not_know():
@@ -1023,26 +1551,38 @@ def test_the_route_refuses_a_payload_it_does_not_know():
 
 
 @pytest.mark.asyncio
-async def test_the_memory_route_answers_busy_and_provider_faults_as_retryable(monkeypatch, request_):
+async def test_the_memory_route_answers_busy_and_provider_faults_with_the_409_retry_contract(monkeypatch, request_):
     run = AsyncMock(return_value='done')
     monkeypatch.setattr(memory, 'run_task', run)
     body = route.MemoryRequest(uid='u', cid='c')
     assert await route.extract_memory(body, request_, _retry=0) == {'outcome': 'done'}
     run.assert_awaited_once_with('u', 'c')
-    run.return_value = 'busy'
-    with pytest.raises(HTTPException) as raised:
-        await route.extract_memory(body, request_, _retry=0)
-    assert raised.value.status_code == 503
+    for reason in ('lock', 'claim'):
+        run.return_value = reason
+        busy = memory.metrics.MEMORY_BUSY.labels(reason)
+        before = busy._value.get()
+        answered = await route.extract_memory(body, request_, _retry=0)
+        assert answered.status_code == 409  # contract (d): never a queue-throttling 503
+        assert json.loads(answered.body) == {'status': 'retry', 'reason': RetryReason.LOCKED.value}
+        assert busy._value.get() == before + 1
     response = httpx.Response(502, request=httpx.Request('POST', 'https://provider.invalid/v1/chat/completions'))
     run.side_effect = openai.InternalServerError('provider request failed', response=response, body=None)
     counted = RETRYABLE_PROCESSING_RESPONSES_TOTAL.labels(
         failure_class='provider_status', route='conversations_v3_memory'
     )
     before = counted._value.get()
+    answered = await route.extract_memory(body, request_, _retry=0)
+    assert answered.status_code == 409
+    assert json.loads(answered.body) == {'status': 'retry', 'reason': RetryReason.DEPENDENCY_WARMING.value}
+    assert counted._value.get() == before + 1  # under its own registered route label, not "other"
+    run.side_effect = HTTPException(503, {'code': RETRYABLE_CONVERSATION_PROCESSING_ERROR_CODE})
+    answered = await route.extract_memory(body, request_, _retry=0)
+    assert answered.status_code == 409
+    assert json.loads(answered.body)['reason'] == RetryReason.DEPENDENCY_WARMING.value
+    run.side_effect = HTTPException(404, 'typed answer')
     with pytest.raises(HTTPException) as raised:
         await route.extract_memory(body, request_, _retry=0)
-    assert raised.value.status_code == 503
-    assert counted._value.get() == before + 1  # under its own registered route label, not "other"
+    assert raised.value.status_code == 404
     run.side_effect = ValueError('bug')
     with pytest.raises(ValueError):
         await route.extract_memory(body, request_, _retry=0)

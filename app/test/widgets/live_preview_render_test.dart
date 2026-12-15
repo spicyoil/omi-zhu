@@ -21,7 +21,6 @@ import 'package:omi/backend/schema/structured.dart';
 import 'package:omi/backend/schema/phone_call.dart';
 import 'package:omi/backend/schema/transcript_segment.dart';
 import 'package:omi/l10n/app_localizations.dart';
-import 'package:omi/pages/conversations/widgets/processing_capture.dart';
 import 'package:omi/pages/conversations/home/home_live_rows.dart';
 import 'package:omi/pages/conversations/home/home_model.dart';
 import 'package:omi/pages/episodes/live_episode_page.dart';
@@ -59,6 +58,9 @@ const _evidence = String.fromEnvironment('OMI_LIVE_PREVIEW_EVIDENCE_DIR');
 const _largestTextScale = 3.1;
 
 class _Device extends ChangeNotifier implements DeviceProvider {
+  @override
+  bool get havingNewFirmware => false;
+
   static final _pendant = BtDevice(id: 'omi', name: 'Omi', type: DeviceType.omi, rssi: -40);
   @override
   BtDevice? get connectedDevice => _pendant;
@@ -757,6 +759,11 @@ void main() {
         await shoot(tester, name('home-placeholder-preview', light),
             light: light, home: placeholderRow(), capture: capture);
 
+        if (!verified) {
+          expect(find.text(en.checkingRecording), findsOneWidget);
+          expect(find.text(en.live), findsNothing);
+          return;
+        }
         final subtitle = tester.widget<Text>(find.byKey(const Key('home_live_row_subtitle')));
         if (showsPreview) {
           expect(subtitle.data, contains('overnight run looks clean'));
@@ -778,10 +785,8 @@ void main() {
       await shoot(tester, name('home-placeholder-preview-connecting', light),
           light: light, home: placeholderRow(), capture: capture);
 
-      // The title says the link is being verified; the words heard so far stay under it.
-      expect(find.text(en.captureConnecting), findsOneWidget);
-      final subtitle = tester.widget<Text>(find.byKey(const Key('home_live_row_subtitle')));
-      expect(subtitle.data, en.live);
+      expect(find.text(en.checkingRecording), findsOneWidget);
+      expect(find.text(en.live), findsNothing);
       expect(find.textContaining('overnight run looks clean', findRichText: true), findsNothing);
     });
 
@@ -801,29 +806,6 @@ void main() {
       await shoot(tester, name('summary-continues-hit-area', light),
           light: light, home: const LiveEpisodePage(), capture: capture, episodes: episodes);
       expect(find.text('Continues “Earlier plans”'), findsOneWidget);
-    });
-
-    testWidgets('home capture card shows the newest preview line in its last-line slot ($theme)', (tester) async {
-      android = onAndroid;
-      final (preview, _) = await tester.runAsync(() => previewIn(_State.streaming)) ?? (null, null);
-      final capture = captureFor(_State.streaming, preview);
-      addTearDown(capture.dispose);
-      await shoot(tester, null,
-          light: light,
-          // Read the palette at build time, after shoot() selects light or dark.
-          home: Builder(
-            builder: (context) => Scaffold(
-              backgroundColor: OmiColors.surface0,
-              body: const SafeArea(
-                child: Padding(
-                  padding: EdgeInsets.all(OmiSpacing.md),
-                  child: Align(alignment: Alignment.topCenter, child: ConversationCaptureWidget(showsCall: true)),
-                ),
-              ),
-            ),
-          ),
-          capture: capture);
-      expect(find.textContaining('and if the overnight run looks clean we can', findRichText: true), findsOneWidget);
     });
   }
 }

@@ -705,6 +705,7 @@ class CanonicalMemoryBackend:
         vector_only: bool = False,
         budget: Optional[ListReadBudget] = None,
         owner_summary: bool = False,
+        similarity_ranked: bool = False,
     ) -> List[MemorySearchMatch]:
         search_kwargs: Dict[str, Any] = {
             "limit": limit,
@@ -714,6 +715,8 @@ class CanonicalMemoryBackend:
         }
         if owner_summary:
             search_kwargs["owner_summary"] = True
+        if similarity_ranked:
+            search_kwargs["similarity_ranked"] = True
         if vector_only:
             search_kwargs.update(vector_only=True, budget=budget)
         if ledger_kinds is not None:
@@ -736,7 +739,8 @@ class CanonicalMemoryBackend:
             memory_obj = search_result_to_memorydb(uid, item, **({'owner_summary': True} if owner_summary else {}))
             if memory_obj.is_locked or memory_obj.user_review is False or memory_obj.invalid_at is not None:
                 continue
-            raw_score = item.get("score") or item.get("relevance_score")
+            # A similarity-ranked hit scores on the historical cosine scale, not the rank placeholder.
+            raw_score = item.get("vector_score", item.get("score") or item.get("relevance_score"))
             try:
                 score = float(raw_score) if raw_score is not None else 1.0 - rank * 0.0001
             except (TypeError, ValueError):
@@ -2595,7 +2599,7 @@ class MemoryService:
                     return {
                         memory_id: status
                         for memory_id in normalized_ids
-                        if (status := self._canonical_status(uid, memory_id))
+                        if (status := self._canonical_status(uid, memory_id, budget=budget))
                     }
                 missing_ids: List[str] = []
                 for index, memory_id in enumerate(chunk):
@@ -2621,14 +2625,18 @@ class MemoryService:
                     return {
                         memory_id: status
                         for memory_id in normalized_ids
-                        if (status := self._canonical_status(uid, memory_id))
+                        if (status := self._canonical_status(uid, memory_id, budget=budget))
                     }
                 for index, memory_id in enumerate(missing_ids):
                     override_snapshot = (override_by_path or {}).get(override_refs[index].path)
                     if getattr(override_snapshot, "exists", False) is True:
                         statuses[memory_id] = self._present_override_status(override_snapshot)
             return statuses
-        return {memory_id: status for memory_id in normalized_ids if (status := self._canonical_status(uid, memory_id))}
+        return {
+            memory_id: status
+            for memory_id in normalized_ids
+            if (status := self._canonical_status(uid, memory_id, budget=budget))
+        }
 
     def _canonical_statuses_by_query(
         self,
@@ -2934,10 +2942,7 @@ class MemoryService:
             canonical = self._canonical_read(uid, authoritative=authoritative, **canonical_kwargs)
         except ListReadBudgetExhausted:
             if authoritative:
-                # Released search keeps the previous contract: a dead request
-                # budget returns an empty window. The budget is already flagged
-                # truncated (#11831).
-                return []
+                raise
             # The canonical keyset stopped on the shared request budget. Keep
             # merging historical rows through its own budgeted reader; that
             # reader stops on the same budget instead of streaming the canonical
@@ -2987,6 +2992,8 @@ class MemoryService:
                     budget=budget,
                     **({"index_state": read_state.index} if read_state is not None else {}),
                 )
+                if authoritative and budget is not None:
+                    budget.check()
                 merged = list(canonical)
                 identity_suppressed = 0
                 state_suppressed = 0
@@ -3043,6 +3050,8 @@ class MemoryService:
                     step=max(bounded_limit, window),
                 )
         except ListReadBudgetExhausted:
+            if authoritative:
+                raise
             # The shared request budget ended this read mid-merge. ``merged``
             # holds the last fully assembled round; keep the merged view from
             # the last completed round so the page stays an honest prefix.
@@ -3548,6 +3557,7 @@ class MemoryService:
         budget: Optional[ListReadBudget] = None,
         single_attempt: bool = False,
         owner_summary: bool = False,
+        similarity_ranked: bool = False,
     ) -> List[MemorySearchMatch]:
         capped = max(1, min(int(limit or 5), 20))
         # Default 3× oversample so dedup/canonical suppression still yields `limit` hits.
@@ -3566,6 +3576,8 @@ class MemoryService:
                 budget.check()
             if owner_summary:
                 canonical_kwargs["owner_summary"] = True
+            if similarity_ranked:
+                canonical_kwargs["similarity_ranked"] = True
             if vector_only:
                 canonical_kwargs.update(vector_only=True, budget=budget)
             if ledger_kinds is not None:
@@ -3801,16 +3813,24 @@ class MemoryService:
             next_offset=next_offset,
         )
 
-    def search_mcp(self, uid: str, query: str, *, limit: int = 5) -> List[McpSearchPayload]:
+    def search_mcp(
+        self,
+        uid: str,
+        query: str,
+        *,
+        limit: int = 5,
+        project_fields: Callable[[Dict[str, Any]], Dict[str, Any]] = memory_provenance_timestamps,
+    ) -> List[McpSearchPayload]:
         return [
             {
                 "id": match.memory.id,
                 "content": match.memory.content,
                 "category": match.memory.category.value,
                 "relevance_score": round(float(match.score), 4),
-                **memory_provenance_timestamps(match.memory.model_dump()),
+                **project_fields(match.memory.model_dump()),
             }
-            for match in self.search(uid, query, limit=limit)
+            # relevance_score is the query's cosine in both stores, so they rank on one scale.
+            for match in self.search(uid, query, limit=limit, similarity_ranked=True)
         ]
 
     def default_product_search(
@@ -3824,6 +3844,7 @@ class MemoryService:
         offset: int = 0,
         view: str = 'released',
         as_of: Optional[datetime] = None,
+        budget: Optional[ListReadBudget] = None,
     ) -> Dict[str, Any]:
         """Return one default-memory product view across both physical origins.
 
@@ -3859,6 +3880,9 @@ class MemoryService:
         }
         if as_of is not None:
             read_kwargs["as_of"] = as_of
+        if budget is not None:
+            budget.check()
+            read_kwargs["budget"] = budget
         # Search keeps the authoritative collection read. List reads are the
         # path that must not stream ``memory_items``.
         rows = self.read(uid, authoritative=True, **read_kwargs)
@@ -3868,6 +3892,8 @@ class MemoryService:
         query_tokens = {token for token in query_words if len(token) > 2} or query_words
         items: List[Dict[str, Any]] = []
         for memory in rows:
+            if budget is not None:
+                budget.check()
             # archive_requires_explicit_query: this default product search never
             # admits Archive, regardless of physical origin.
             if memory.is_locked:
@@ -3902,6 +3928,8 @@ class MemoryService:
                 }
             )
 
+        if budget is not None:
+            budget.check()
         total_count = len(items)
         paged = items[bounded_offset : bounded_offset + bounded_limit]
         return self._default_product_search_response(

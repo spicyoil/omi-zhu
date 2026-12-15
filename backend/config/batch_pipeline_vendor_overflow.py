@@ -1,7 +1,7 @@
 """GPU-capacity overflow to batch STT vendors (vendor_route_contracts.FLAGS).
 
 One rule for every recording (SCA-5986, David 11-30): inside the vendor-routing cohort, a GPU unit
-that has waited for the GPU longer than ``BATCH_VENDOR_OVERFLOW_ENTER_SECONDS`` moves to a vendor,
+outside idle allowance processing that has waited for the GPU longer than ``BATCH_VENDOR_OVERFLOW_ENTER_SECONDS`` moves to a vendor,
 oldest first, whatever its priority, but only into a free vendor in-flight slot
 (``utils.batch_pipeline.overflow_pump``). The legacy-sync capacity fallback keeps its own FRESH
 saturation test (``gpu_overflow``): an owner whose legacy sync is still on keeps a new fresh upload
@@ -13,6 +13,7 @@ Read per call, never snapshotted at import. Malformed or out-of-range numbers ke
 import math
 import os
 
+from config.batch_pipeline import Priority
 from config.refactor_switches import default_on as rollout_default_on
 
 ENTER_SECONDS_DEFAULT = 1200.0
@@ -20,14 +21,29 @@ SECONDS_MIN = 60.0
 SECONDS_MAX = 21600.0
 MIN_READY_UNITS_DEFAULT = 300
 MIN_READY_UNITS_MAX = 100000
+VENDOR_PRIORITIES = (Priority.FRESH, Priority.RECENT, Priority.DEEP)
 
 
 def overflow_enabled() -> bool:
-    """Vendor overflow kill switch (unset is on). False keeps every capable unit on GPU (the pump stops)."""
+    """Vendor overflow kill switch (unset is on). False stops deferred and Sync admission overflow."""
     return rollout_default_on(
         'BATCH_VENDOR_OVERFLOW_ENABLED',
         os.getenv('BATCH_VENDOR_OVERFLOW_ENABLED', 'true').strip().lower() != 'false',
     )
+
+
+def overflow_priorities() -> frozenset[int]:
+    """Priorities eligible for vendor overflow; malformed lists keep FRESH only.
+
+    FRESH is always included. Read at admission so expanding beyond FRESH requires an explicit config.
+    """
+    default = frozenset({int(Priority.FRESH)})
+    names = {priority.name.lower(): int(priority) for priority in VENDOR_PRIORITIES}
+    tokens = os.getenv('BATCH_VENDOR_OVERFLOW_PRIORITIES', '').strip().lower().split(',')
+    tokens = [token.strip() for token in tokens]
+    if any(token not in names for token in tokens):
+        return default
+    return default | frozenset(names[token] for token in tokens)
 
 
 def legacy_capacity_fallback_enabled() -> bool:

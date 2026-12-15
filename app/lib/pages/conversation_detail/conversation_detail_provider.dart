@@ -81,7 +81,9 @@ class ConversationDetailProvider extends ChangeNotifier
     ConversationReprocessCall? reprocess,
     ConversationDetailFetchCall? fetchConversation,
     Future<ConversationByIdResult> Function(String)? fetchConversationResult,
+    Future<ConversationByIdResult> Function(String)? backgroundFetchConversationResult,
     SpeakerRejectionCall? rejectSpeaker,
+    SpeakerLineRejectionCall? rejectLine,
     EnabledSummaryAppsFetch? fetchEnabledSummaryApps,
     SuggestedSummaryAppsFetch? fetchSuggestedSummaryApps,
     PreferredSummaryAppWrite? writePreferredSummaryApp,
@@ -89,7 +91,7 @@ class ConversationDetailProvider extends ChangeNotifier
     Future<CalendarEventLink?> Function(String, String)? linkCalendar,
     Future<CalendarEventLink?> Function(String)? autoLinkCalendar,
   })  : _assignSpeaker = assignSpeaker ?? assignBulkConversationTranscriptSegments,
-        _assignRecording = assignRecording ?? (assignSpeaker == null ? assignRecordingSpeakers : null),
+        _assignRecording = assignRecording ?? (assignSpeaker == null ? correctRecordingLabels : null),
         _fetchRecording = fetchRecording ??
             (assignSpeaker == null
                 ? (id) async {
@@ -104,10 +106,20 @@ class ConversationDetailProvider extends ChangeNotifier
                   }
                 : (_) async => null),
         _rejectSpeaker = rejectSpeaker ?? rejectConversationSpeaker,
+        _rejectLine = rejectLine ?? rejectConversationLine,
         _reprocess = reprocess ?? reProcessConversationServer,
         _fetchConversationResult = fetchConversationResult ??
             (fetchConversation == null
                 ? ((id) => getConversationDetailReadResult(id, userInitiated: true))
+                : ((id) async {
+                    final value = await fetchConversation(id);
+                    return (item: value, ok: value != null, inaccessible: false);
+                  })),
+        // A read after the reader left carries no open mark (conversation_detail_intent.dart).
+        _backgroundReadResult = backgroundFetchConversationResult ??
+            fetchConversationResult ??
+            (fetchConversation == null
+                ? getConversationDetailReadResult
                 : ((id) async {
                     final value = await fetchConversation(id);
                     return (item: value, ok: value != null, inaccessible: false);
@@ -140,7 +152,9 @@ class ConversationDetailProvider extends ChangeNotifier
   @override
   final PreferredSummaryAppWrite preferredSummaryAppWrite;
   final Future<ConversationByIdResult> Function(String) _fetchConversationResult;
+  final Future<ConversationByIdResult> Function(String) _backgroundReadResult;
   final SpeakerRejectionCall _rejectSpeaker;
+  final SpeakerLineRejectionCall _rejectLine;
   String? _speakerSummaryConversationId;
   int _speakerEditGeneration = 0;
   final Expando<int> _segmentLabelGeneration = Expando<int>();
@@ -587,7 +601,7 @@ class ConversationDetailProvider extends ChangeNotifier
       }
       // This also follows a safety-WAL donor's bridge redirect. Reprocess
       // itself does not follow that redirect or accept a deleted conversation.
-      final current = (await _fetchConversationResult(conversationId)).item;
+      final current = (await _backgroundReadResult(conversationId)).item;
       if (current == null ||
           current.deleted ||
           _speakerConversationDeleted(conversationId) ||
@@ -604,7 +618,8 @@ class ConversationDetailProvider extends ChangeNotifier
   }
 
   /// Tells Omi the label on [segment]'s voice is wrong: every line of that voice carrying the same
-  /// label is cleared at once, and restored if the server did not accept the rejection.
+  /// label is cleared at once, and restored if the server did not accept the rejection. Speech placed
+  /// with no voice is only its own line, even when a real voice carries the same speaker id.
   Future<bool> rejectSpeakerLabel(TranscriptSegment segment, SpeakerRejection kind) async {
     final target = conversationOrNull;
     if (target == null) return false;
@@ -614,7 +629,9 @@ class ConversationDetailProvider extends ChangeNotifier
     final rejectedPerson = segment.personId;
     final wasUser = segment.isUser;
     final selected = target.transcriptSegments
-        .where((s) => s.speakerId == segment.speakerId && s.isUser == wasUser && s.personId == rejectedPerson)
+        .where((s) => source.isUnplacedSpeech
+            ? s.id == source.id
+            : s.speakerId == source.speakerId && s.isUser == wasUser && s.personId == rejectedPerson)
         .toList();
     if (selected.isEmpty) return false;
     final before = {for (final s in selected) s: (s.isUser, s.personId, s.speakerLabelSource)};
@@ -636,7 +653,7 @@ class ConversationDetailProvider extends ChangeNotifier
       selected,
       before,
       generation,
-      segment.speakerId,
+      source,
       kind,
       rejectedPerson,
       _speakerSaveTail,
@@ -651,20 +668,22 @@ class ConversationDetailProvider extends ChangeNotifier
     List<TranscriptSegment> selected,
     Map<TranscriptSegment, (bool, String?, String?)> before,
     int generation,
-    int speakerId,
+    TranscriptSegment source,
     SpeakerRejection kind,
     String? rejectedPerson,
     Future<void> previousSave,
   ) async {
     try {
       await previousSave;
-      final result = await _rejectSpeaker(
-        target.id,
-        speakerId,
-        kind,
-        personId: kind == SpeakerRejection.notPerson ? rejectedPerson : null,
-        segmentIds: [for (final s in selected) s.id],
-      );
+      final result = source.isUnplacedSpeech
+          ? await _rejectLine(target.id, source, kind)
+          : await _rejectSpeaker(
+              target.id,
+              source.speakerId,
+              kind,
+              personId: kind == SpeakerRejection.notPerson ? rejectedPerson : null,
+              segmentIds: [for (final s in selected) s.id],
+            );
       if (result case ApiSuccess<ServerConversation>(:final data)) {
         if (!_isDisposed &&
             _speakerEditGenerationByConversation[target.id] == generation &&
@@ -1188,10 +1207,12 @@ class ConversationDetailProvider extends ChangeNotifier
           switch (result) {
             ReprocessBusy() => SummaryFailureKind.busy,
             ReprocessRateLimited() => SummaryFailureKind.rateLimited,
+            ReprocessProviderAccountFailure() => SummaryFailureKind.providerAccount,
             ReprocessTranscriptionPending() => SummaryFailureKind.transcriptionPending,
             _ when appId != null => SummaryFailureKind.template,
             _ => SummaryFailureKind.generic,
           },
+          providerAccountFailure: result is ReprocessProviderAccountFailure ? result : null,
         );
         return false;
       }
@@ -1270,11 +1291,20 @@ class ConversationDetailProvider extends ChangeNotifier
     reprocessConversationId = '';
   }
 
-  void _failReprocess(ServerConversation target, String? appId, SummaryFailureKind kind) {
+  void _failReprocess(ServerConversation target, String? appId, SummaryFailureKind kind,
+      {ReprocessProviderAccountFailure? providerAccountFailure}) {
     _finishReprocessLoading();
     lastFailedReprocessConversationId = target.id;
     lastFailedReprocessAppId = appId;
-    recordSummaryFailure(SummaryFailure(conversationId: target.id, kind: kind, appId: appId));
+    recordSummaryFailure(
+      SummaryFailure(
+        conversationId: target.id,
+        kind: kind,
+        appId: appId,
+        providerAccountCode: providerAccountFailure?.code,
+        providerAccountGatewayMessage: providerAccountFailure?.gatewayMessage,
+      ),
+    );
     // Not transcribed is not an error: a summary retry cannot change it.
     kind == SummaryFailureKind.transcriptionPending
         ? notifyInfo('REPROCESS_TRANSCRIPTION_PENDING')

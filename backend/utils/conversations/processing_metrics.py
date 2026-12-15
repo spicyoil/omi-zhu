@@ -7,7 +7,9 @@ from prometheus_client import Counter
 
 FROM_SEGMENTS_METRIC_ROUTE = 'from_segments'
 REPROCESS_METRIC_ROUTE = 'reprocess'
-RETRYABLE_PROCESSING_FAILURE_CLASSES = frozenset({'timeout', 'transport', 'provider_status'})
+RETRYABLE_PROCESSING_FAILURE_CLASSES = frozenset(
+    {'timeout', 'transport', 'provider_status', 'request_budget_exhausted'}
+)
 RETRYABLE_PROCESSING_ROUTES = frozenset(
     {
         'conversation_processing',
@@ -27,7 +29,7 @@ RETRYABLE_PROCESSING_ROUTES = frozenset(
 
 RETRYABLE_PROCESSING_RESPONSES_TOTAL = Counter(
     'omi_conversation_processing_retryable_responses_total',
-    'Conversation processing and internal task failures answered with the typed retryable response',
+    'Conversation processing and internal task failures answered with a retryable response (typed 503 for synchronous callers, 409 retry_response for task targets)',
     ['failure_class', 'route'],
 )
 

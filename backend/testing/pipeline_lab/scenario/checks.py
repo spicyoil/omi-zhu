@@ -13,11 +13,12 @@ counts per queue, ``v3/tasks.LoopbackTasks.stats``).
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 from typing import Any, Mapping, Optional, Sequence
 
 from testing.pipeline_lab.scenario import budget as budgets
-from testing.pipeline_lab.scenario.spec import FINISH_ALIAS, Check, Scenario
+from testing.pipeline_lab.scenario.spec import END_ALIAS, FINISH_ALIAS, Check, Scenario
 
 # Process exit codes for ``scenario run`` (one scenario): passed / xfail 0, failed / xpass 1, error 2.
 # ``nondeterministic``: ``--repeat`` saw results differ between repeats of the same scenario.
@@ -80,9 +81,11 @@ def conversation_row(row: Mapping[str, Any], label_of, words: int, lines: Option
         'has_notes': has_notes(row),
         # The summary stage still owes this row its notes pass (the outline's own line already counts as notes).
         'summary_owed': bool(row.get('v3_process_pending')),
+        'rewrites': row.get('v3_rewrites', 0),
         'notes_digest': notes_digest(row),
         'handle': str(row.get('id') or '')[:8],
         'recordings': [label_of(str(r)) for r in row.get('v3_recording_ids') or []],
+        'piece_sources': sorted({label_of(p['recording_id']) for p in row.get('recording_pieces') or []}),
         'words': words,
         'lines': len(row.get('transcript_segments') or []) if lines is None else lines,
         'visible': bool(
@@ -97,6 +100,8 @@ def conversation_row(row: Mapping[str, Any], label_of, words: int, lines: Option
         'status': getattr(status, 'value', status),
         'deleted': bool(row.get('deleted')),
         'started_at': row.get('started_at'),
+        # The owner's End that closed it (``@end`` checks); None for every other conversation.
+        'end_cut': row.get('v3_manual_cut_at'),
     }
 
 
@@ -128,6 +133,18 @@ def speaker_misses(card: Optional[Mapping[str, Any]], want: Mapping[str, Any]) -
     return misses
 
 
+def _instant(value: Any) -> Any:
+    """An instant as the rows carry it (ISO text) or as a datetime, comparable; None when it is neither."""
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc)
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value.replace('Z', '+00:00')).astimezone(timezone.utc)
+        except ValueError:
+            return None
+    return None
+
+
 def _matches(conv: Mapping[str, Any], fields: Mapping[str, Any]) -> list[str]:
     """Mismatches of one conversation against the check's fields (empty = it matches)."""
     misses = []
@@ -141,6 +158,9 @@ def _matches(conv: Mapping[str, Any], fields: Mapping[str, Any]) -> list[str]:
         elif key == 'recordings_include':
             ok = set(want) <= set(conv['recordings'])
             have = conv['recordings']
+        elif key == 'passage_counts':
+            have = {phrase: conv.get(key, {}).get(phrase) for phrase in want}
+            ok = have == want
         elif key == 'min_words':
             ok = conv['words'] >= want
             have = conv['words']
@@ -194,6 +214,21 @@ def _paging_result(paging: Optional[Mapping[str, Any]]) -> tuple[bool, str]:
     return (not problems), (summary + ('; ' + ', '.join(problems) if problems else ''))
 
 
+def _recording_facts(check: Check, facts: Mapping[str, Any]) -> dict[str, Any]:
+    """What the run knows about one recording for the fields the check names: its fast-finish outcome and,
+    with STT routing on, what routing decided for it (``None`` for a field routing did not answer)."""
+    route = (facts.get('stt_routes') or {}).get(check.recording) or {}
+    known = {
+        'fast_finish': (facts.get('fast_finish') or {}).get(check.recording, 'none'),
+        'claims': (facts.get('claims') or {}).get(check.recording),
+        'route': route.get('route'),
+        'route_reason': route.get('reason'),
+        'lid_probes': route.get('lid_probes'),
+        'gpu_refused': route.get('gpu_refused'),
+    }
+    return {key: known[key] for key in check.fields} if check.fields else {'fast_finish': known['fast_finish']}
+
+
 def evaluate(
     check: Check,
     snapshot: Sequence[Mapping[str, Any]],
@@ -205,10 +240,14 @@ def evaluate(
         key, cap = check.budget
         ok, detail, _ = budgets.evaluate_budget(key, cap, facts.get('ops'))
         return CheckResult(check, ok, detail)
+    if check.quality is not None:
+        have = (facts.get('quality') or {}).get(check.quality[0])
+        return CheckResult(check, have == check.quality[1], f'{check.quality[0]}={have}')
     if check.recording is not None:
-        have = (facts.get('fast_finish') or {}).get(check.recording, 'none')
-        want = check.fields.get('fast_finish')
-        return CheckResult(check, have == want, f'fast_finish={have!r}' + ('' if have == want else f' (want {want!r})'))
+        have = _recording_facts(check, facts)
+        wrong = {key: want for key, want in check.fields.items() if have.get(key) != want}
+        detail = ', '.join(f'{key}={have.get(key)!r}' for key in check.fields)
+        return CheckResult(check, not wrong, detail + (f' (want {wrong})' if wrong else ''))
     if check.finish_response is not None:
         taps = list(facts.get('finish_taps') or [])
         if len(taps) < check.finish_response:
@@ -239,9 +278,11 @@ def evaluate(
     label = finish_label if check.conversation_of == FINISH_ALIAS else check.conversation_of
     if label is None:
         return CheckResult(check, False, 'the Finish cut no recording')
-    holders = [c for c in live if label in c['recordings']]
-    if not holders:
-        return CheckResult(check, False, f'no conversation holds {label}')
+    if label == END_ALIAS:
+        end_at = facts.get('end_at')
+        holders = [c for c in live if end_at is not None and _instant(c.get('end_cut')) == _instant(end_at)]
+    else:
+        holders = [c for c in live if label in c['recordings']]
     fields = dict(check.fields)
     if 'holders' in fields:
         want = fields.pop('holders')
@@ -249,6 +290,8 @@ def evaluate(
             return CheckResult(check, False, f'holders={len(holders)} (want {want})')
         if not fields:
             return CheckResult(check, True, f'{label} in {len(holders)} conversation(s)')
+    if not holders:
+        return CheckResult(check, False, f'no conversation holds {label}')
     misses = {c['handle']: _matches(c, fields) for c in holders}
     good = [handle for handle, miss in misses.items() if not miss]
     if good:
@@ -310,10 +353,7 @@ def actual_of(
     if check.budget is not None:
         return {'budget': check.budget[0], 'count': budgets.measured(facts.get('ops') or {}, check.budget[0])}
     if check.recording is not None:
-        return {
-            'recording': check.recording,
-            'fast_finish': (facts.get('fast_finish') or {}).get(check.recording, 'none'),
-        }
+        return {'recording': check.recording, **_recording_facts(check, facts)}
     if check.finish_response is not None:
         taps = list(facts.get('finish_taps') or [])
         return {'tap': taps[check.finish_response - 1] if len(taps) >= check.finish_response else None}
@@ -328,14 +368,18 @@ def actual_of(
         hidden = [c for c in live if label in c['recordings'] and not c['visible']]
         return {'label': label, 'hidden': [{k: c.get(k) for k in VERDICT_FIELDS} for c in hidden]}
     label = finish_label if check.conversation_of == FINISH_ALIAS else check.conversation_of
-    holders = [c for c in live if label is not None and label in c['recordings']]
+    if label == END_ALIAS:
+        end_at = facts.get('end_at')
+        holders = [c for c in live if end_at is not None and _instant(c.get('end_cut')) == _instant(end_at)]
+    else:
+        holders = [c for c in live if label is not None and label in c['recordings']]
     if not holders:
         return {'label': label, 'conversation': None}
     chosen = next((c for c in holders if not _matches(c, check.fields)), holders[0])
     conversation = {k: chosen.get(k) for k in VERDICT_FIELDS}
     if 'speakers' in check.fields:  # the scorecard: numbers only
         conversation['speakers'] = chosen.get('speakers')
-    for key in ('memory_runs', 'memory_final', 'summary_owed'):  # shown where a check asks for them
+    for key in ('memory_runs', 'memory_final', 'summary_owed', 'rewrites'):  # shown where a check asks for them
         if key in check.fields:
             conversation[key] = chosen.get(key)
     return {'label': label, 'conversation': conversation, 'holders': len(holders)}

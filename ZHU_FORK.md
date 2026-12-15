@@ -79,3 +79,25 @@ Upstream `main` (`Batch vendor overflow... (#26816)`) was 4942 commits ahead of 
 The phone drain is still upstream's seal/custody pipeline, including clock-recovery budget, refusal reservation, mobile-batch holds, and the receipt-wait experiment hooks. The two send sites call `ArmOfflineUploader` instead of `SyncUploadGate`. A file is marked synced and `_deleteWal` removes the phone copy only after HTTP 200 with `stored: true` and a matching sha256. Unconfirmed files stay `miss`. Confirmed files are not given an Omi `jobId`. `onRecordingUploadAccepted` is not called from those drains. Omi's sync rate limiter does not skip the ARM drain. Leftover `uploaded` rows are reported missing to the reconciler, so they return to `miss` and upload to ARM. Production does not open Omi's receipts-wait request; a test-injected fetcher still can. Capture-commit audits still run, but they do not mark a phone file synced. Transcript coverage does not release the phone copy either.
 
 The ring pull no longer stays off for custom STT, and it waits for Wi-Fi/Ethernet or charging, same as pendant discover and sealed upload. Bounded realtime STT (`PurePollingSocket`, disk backlog, 30s batches) was untouched by upstream and stayed. `uploadLocalFilesV2` and `fetchSyncJobStatus` still throw. App version in `app/pubspec.yaml` after the merge: `1.0.543+992`.
+
+### 2026-12-15 — upstream `1b25e9aa60162fab17fa26c7ebc111bc071fc844`
+
+Upstream `main` (`Firestore: dispatch guarded composite pruning (SCA-9153) (#28594)`) was 6162 commits ahead of `ec27125136`. Fork `main` fast-forwarded to that commit and was pushed.
+
+Four local commits (pendant mute/unmute haptic, stable haptic pulses, ARM transcripts on Home by date, ARM conversation cards on Home, detail and search) were applied with `git am` onto `768e622c43` before the merge. `zhu` then merged upstream with a merge commit. Git conflicts were:
+
+- `app/android/app/build.gradle`
+- `app/android/gradle.properties`
+- `app/lib/backend/http/api/conversations.dart`
+- `app/lib/pages/conversations/conversations_page.dart`
+- `app/lib/providers/sync_provider.dart`
+- `app/lib/services/capture/capture_controller.dart`
+- `app/lib/services/sockets/pure_polling.dart`
+- `app/lib/services/wals/capture_committed_custody.dart`
+- `app/lib/services/wals/local_wal_sync.dart`
+
+Prod `applicationId` stays `com.friend.ios.arm`, the launcher label stays Omi Zhu, native libs stay compressed, and Crashlytics mapping upload stays disabled. `android.newDsl=false` and `android.builtInKotlin=false` stayed with upstream's `klaviyoIncludeForms=false`. The auth callback scheme stays `omi-arm`.
+
+The phone drain is still upstream's seal/custody pipeline. The batch drain and the single-WAL drain call `ArmOfflineUploader`. A file is marked synced and `_deleteWal` removes the phone copy only after HTTP 200 with `stored: true` and a matching sha256. Unconfirmed files stay `miss`. Confirmed files are not given an Omi `jobId`. `onRecordingUploadAccepted` is not called from those drains. Omi's sync rate limiter does not skip the ARM drain, and Omi's out-of-minutes fence does not skip it either. Leftover `uploaded` rows are reported missing to the reconciler. `uploadLocalFilesV2` and `fetchSyncJobStatus` still throw. Capture-commit audits still run, but they do not mark a phone file synced or record `serverAudio`. Transcript coverage does not release an uploadable phone copy. Custom STT does not disable offline auto-sync. Ring pull, device discover, and sealed upload still wait for Wi-Fi/Ethernet or charging.
+
+Pendant mute haptic (3 short) and unmute haptic (1 short) stayed, including the stabilized pulse timing. ARM conversation cards, Home transcripts by date, the detail page, and local ARM search stayed on top of upstream's Home layout. Bounded realtime STT stayed beside upstream's polling retry and request-size cap. App version in `app/pubspec.yaml` after the merge: `1.0.543+992`.

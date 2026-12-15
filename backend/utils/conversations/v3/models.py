@@ -5,9 +5,10 @@ import json
 from collections.abc import Mapping
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
-from datetime import datetime
+from datetime import datetime, timezone
 from time import monotonic
 from typing import Any, Awaitable, Callable, TypeVar
+from zoneinfo import ZoneInfo
 
 from google.cloud import firestore
 from database.account_deletion_marker import account_deletion_document, account_deletion_firestore_client
@@ -15,19 +16,22 @@ from database.account_deletion_policy import account_deletion_marker_blocks_acce
 from langchain_core.callbacks import BaseCallbackHandler
 from openai import APIStatusError, APITimeoutError, DefaultAsyncHttpxClient
 
-from config.llm_spend import v3_summary_first_open_gating_enabled
+from config.llm_spend import background_outline_flex_enabled, v3_summary_first_open_gating_enabled
 from database import conversations_v3_leases as leases
 from utils.executors import db_executor, run_blocking
 from utils.llm import background_flex
 from utils.llm.gateway_client import feature_auto_lane_id
 from utils.llm.usage_tracker import track_usage
 from utils.generated_compute import require_current_generated_compute
-from utils.conversations.v3 import metrics
+from utils.conversations.v3 import metrics, pass_budget
 from utils.conversations.v3.outline import OUTLINE_CACHE_PREFIX
 from utils.llm.prompt_cache import EXPLICIT_CACHE_BREAKPOINT, EXPLICIT_CACHE_OPTIONS, prefix_cache_key
 from utils.summary_quality import valid_title
+from utils.conversations.admission import blocks_personal_extraction
+from utils.llm.action_item_normalization import normalize_action_item_due_dates
 
 OUTLINE_DEADLINE_SECONDS = 60
+SUMMARY_REQUEST_TIMEOUT_SECONDS = 90
 # Leave room to commit even under Firestore's 20-second transaction lock deadline.
 BACKFILL_NOTES_BUDGET_SECONDS = 12
 BACKFILL_NOTES_REQUEST_TIMEOUT_SECONDS = 8
@@ -140,7 +144,7 @@ async def within_notes_admission(invoke: Callable[[], Awaitable[_T]]) -> _T:
     """Cancel provider I/O when the shared admission budget expires."""
     deadline = _backfill_notes_deadline.get()
     if deadline is None:
-        return await invoke()
+        return await pass_budget.bound_provider(invoke)
     remaining = deadline - monotonic()
     if remaining <= 0:
         raise BackfillNotesAdmissionTimeout('backfill_notes_budget_exhausted')
@@ -158,7 +162,10 @@ def notes_client():
     uid, foreground, emit, backfilled, _ = mode
     feature = 'conversation_v3_summary_open' if foreground else 'conversation_v3_summary'
     require_current_generated_compute(feature, uid=uid, provider='openai', allow_byok=False)
-    options = {'request_timeout': BACKFILL_NOTES_REQUEST_TIMEOUT_SECONDS if backfilled else 90, 'max_retries': 0}
+    options = {
+        'request_timeout': BACKFILL_NOTES_REQUEST_TIMEOUT_SECONDS if backfilled else SUMMARY_REQUEST_TIMEOUT_SECONDS,
+        'max_retries': 0,
+    }
     model = get_or_create_omi_gateway_llm(
         feature_auto_lane_id(feature), streaming=bool(emit), options=options, feature=feature
     )
@@ -181,12 +188,20 @@ async def summary_model_attempt():
     if foreground or background_lease is None:
         yield
         return
+    if background_outline_flex_enabled():
+        # Only authenticated, bounded Cloud Tasks deliveries can opt in.
+        preemptible = pass_budget.active()
+    else:
+        preemptible = v3_summary_first_open_gating_enabled()
+    if not preemptible:
+        yield
+        return
     cid, token, closed_at = background_lease
     feature = 'conversation_v3_summary'
     key = 'summary-' + cid
     with background_flex.background_flex(closed_at, features=frozenset({feature})):
         # The gateway needs 42s Standard reserve plus 12s of Flex headroom.
-        if not v3_summary_first_open_gating_enabled() or background_flex.budget_ms(feature) <= 54_000:
+        if background_flex.budget_ms(feature) <= 54_000:
             yield
             return
         await run_blocking(db_executor, leases.mark_llm_preemptible, uid, key, token, True)
@@ -212,7 +227,7 @@ def outline(uid, messages):
             options={'request_timeout': 30, 'max_retries': 0},
             feature='conversation_v3_outline',
         )
-        return asyncio.run(_stream_outline(uid, model, messages))
+        return asyncio.run(pass_budget.bound_provider(lambda: _stream_outline(uid, model, messages)))
 
 
 async def background_outline(uid, messages, *, claim):
@@ -229,12 +244,14 @@ async def background_outline(uid, messages, *, claim):
         deadline = asyncio.timeout(budget_ms / 1000 + 3)
         try:
             async with deadline:
-                response = await model.ainvoke(
-                    messages,
-                    reasoning_effort='none',
-                    response_format={'type': 'json_object'},
-                    extra_headers={background_flex.BUDGET_HEADER: str(budget_ms)},
-                    **options,
+                response = await pass_budget.bound_provider(
+                    lambda: model.ainvoke(
+                        messages,
+                        reasoning_effort='none',
+                        response_format={'type': 'json_object'},
+                        extra_headers={background_flex.BUDGET_HEADER: str(budget_ms)},
+                        **options,
+                    )
                 )
         except TimeoutError:
             if not deadline.expired():
@@ -337,13 +354,35 @@ def foreground():
     return bool(mode and mode[1])
 
 
-def short_tasks(uid, conversation):
-    """Keep the existing task extraction rules without buying a short summary."""
-    from utils.llm.conversation_notes_prompts import ACTION_ITEM_EXTRACTION_RULES
+def _user_zone(tz):
+    try:
+        return ZoneInfo(tz) if tz else timezone.utc
+    except (ValueError, KeyError):
+        return timezone.utc
+
+
+def _local_start(conversation, zone):
+    started = getattr(conversation, 'started_at', None) or getattr(conversation, 'created_at', None)
+    if not isinstance(started, datetime):
+        return ''
+    aware = started if started.tzinfo else started.replace(tzinfo=timezone.utc)
+    return aware.astimezone(zone).replace(tzinfo=None).isoformat(timespec='minutes')
+
+
+def short_tasks(uid, conversation, tz=None):
+    """Keep the existing task extraction rules without buying a short summary.
+
+    The transcript carries only offsets, so the model gets the capture's local start time and timezone to turn
+    "tomorrow at 9" into ``due_at``; the reply's due times are normalized to UTC as the full notes path does.
+    """
+    from utils.llm.conversation_notes_prompts import ACTION_ITEM_EXTRACTION_RULES, VOICE_WORK_ACTION_ITEM_RULE
     from utils.llm.notes_observability import mark_notes_stage
     from models.structured_extraction import ExtractedActionItem
 
     if foreground():
+        return conversation.structured
+    if blocks_personal_extraction(conversation, 'short_tasks'):
+        # R-20261026-02 or a conclusive zero-owner card: no task call (ruling: R-20261026-02).
         return conversation.structured
     require_current_generated_compute('conv_action_items', uid=uid, provider='openai', allow_byok=False)
     # The short v3 lane's own 30 s window: name it so a refused write can say
@@ -352,13 +391,18 @@ def short_tasks(uid, conversation):
     from utils.speakers.display import display_participants
 
     participants = display_participants(conversation.transcript_segments)
+    zone = _user_zone(tz)
     transcript = '\n'.join(
         f'{s.start:.1f} {participants.for_segment(s).label}: {s.text}' for s in conversation.transcript_segments
     )
+    if started := _local_start(conversation, zone):
+        # Segment times are seconds from this local start; due_at is local wall time in this timezone.
+        transcript = f'Conversation started at {started} local time ({getattr(zone, "key", "UTC")}).\n' + transcript
     messages = [
         (
             'system',
             ACTION_ITEM_EXTRACTION_RULES
+            + ('\n- ' + VOICE_WORK_ACTION_ITEM_RULE if getattr(conversation, 'kind', None) == 'voice_work' else '')
             + '\nReturn JSON {"action_items": [...]} with items conforming to: '
             + json.dumps(ExtractedActionItem.model_json_schema()),
         ),
@@ -376,7 +420,7 @@ def short_tasks(uid, conversation):
         # No response_format: the conv_action_items gateway lane declares no structured output and
         # rejects json_object with 400 capability_not_supported, which failed every short v3 tile
         # (2026-11-18). The prompt asks for JSON; _action_items parses it defensively.
-        if backfilled:
+        if backfilled or pass_budget.active():
             from utils.llm.shaped_notes_transport import isolated_notes_model
 
             async def invoke():
@@ -392,6 +436,9 @@ def short_tasks(uid, conversation):
     structured.action_items = [
         ExtractedActionItem.model_validate(item).to_action_item() for item in _action_items(response.content)
     ]
+    normalize_action_item_due_dates(
+        structured.action_items, user_tz=zone, now=datetime.now(timezone.utc), log_past_due_clears=False
+    )
     return structured
 
 

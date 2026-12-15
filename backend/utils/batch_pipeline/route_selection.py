@@ -8,7 +8,8 @@ options code-owned capability admits, applies vendor health and the GPU floor sh
 picks the cheapest (or first, for an ordered table) route that is not failover-only. GPU
 capacity never changes where a unit starts: a GPU unit that waits past the overflow threshold
 moves later, oldest first, into a free vendor slot (``overflow_pump``; ``overflow_language``
-stamps the units that may).
+stamps the units that may). The backend-sync upload recovery path may pass an immediate
+overflow callback to preserve its predecessor route.
 
 Selection only chooses where a unit starts. It never mints a vendor intent: the provider
 stage owns paid-once, failover and ``vendor_held``. A vendor that is unhealthy at admission
@@ -18,6 +19,7 @@ route and the stage holds it with its audio, so an outage never stops admission.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import logging
 from threading import Lock
@@ -26,10 +28,8 @@ from typing import Any
 from config.batch_pipeline_vendor_routing import (
     parse_route_table,
     route_table_raw,
-    vendor_routing_allowlisted,
     vendor_routing_enabled,
     vendor_routing_percent,
-    vendor_routing_shadow_percent,
 )
 from config.policy.batch import cohort_bucket
 from utils.batch_pipeline import vendor_route_contracts as contracts
@@ -158,7 +158,14 @@ def _primary(table: contracts.RouteTable, capable: list[str], primaries: list[st
     return primaries[0], VendorRouteReason.ORDERED
 
 
-def decide(table: contracts.RouteTable, language: str | None, *, byok: bool, uid: str) -> RouteDecision | None:
+def decide(
+    table: contracts.RouteTable,
+    language: str | None,
+    *,
+    byok: bool,
+    uid: str,
+    immediate_gpu_overflow: Callable[[], bool] | None = None,
+) -> RouteDecision | None:
     """Selection over one table; ``None`` when the table offers no capable route."""
     options = contracts.capable_options(table, language)
     capable = [option.route for option in options]
@@ -177,6 +184,10 @@ def decide(table: contracts.RouteTable, language: str | None, *, byok: bool, uid
         return None
     elif primaries:
         selected, reason = _primary(table, capable, primaries)
+        if selected == contracts.GPU and immediate_gpu_overflow is not None:
+            vendors = [route for route in primaries if route != contracts.GPU]
+            if vendors and immediate_gpu_overflow():
+                selected, reason = _primary(table, capable, vendors)[0], VendorRouteReason.GPU_OVERFLOW
     elif healthy:
         # Only failover capacity is healthy (e.g. Modulate down for a language the GPU cannot serve).
         selected, reason = healthy[0], VendorRouteReason.FAILOVER
@@ -211,15 +222,19 @@ def failover_vendors(language: str | None, exclude: frozenset[str] | set[str] = 
 
 def _in_cohort(uid: str, percent: float) -> bool:
     # The batch-pipeline bucket (empty salt): with percent <= batch percent the cohort nests.
-    return bool(uid) and (
-        cohort_bucket(uid, contracts.VENDOR_ROUTING_COHORT_SALT) < percent or vendor_routing_allowlisted(uid)
-    )
+    return bool(uid) and cohort_bucket(uid, contracts.VENDOR_ROUTING_COHORT_SALT) < percent
 
 
-def _table_decision(language: str | None, *, byok: bool, uid: str) -> RouteDecision:
+def _table_decision(
+    language: str | None, *, byok: bool, uid: str, immediate_gpu_overflow: Callable[[], bool] | None
+) -> RouteDecision:
     table, outcome = current_table()
     metrics.table_load(outcome)
-    decision = None if table is contracts.BUILTIN_TABLE else decide(table, language, byok=byok, uid=uid)
+    decision = (
+        None
+        if table is contracts.BUILTIN_TABLE
+        else decide(table, language, byok=byok, uid=uid, immediate_gpu_overflow=immediate_gpu_overflow)
+    )
     if decision is None:
         # No configured table, or one with no capable route for this language: today's routing,
         # whose exact implementation is resolve_route (the builtin table has no floor share).
@@ -235,6 +250,7 @@ def select_route(
     batch_percent: float,
     vendor_eligible: bool,
     gpu_saturated: Any = None,
+    immediate_gpu_overflow: Callable[[], bool] | None = None,
 ) -> RouteDecision:
     """The admission route for one upload. Never raises past today's routing.
 
@@ -242,6 +258,7 @@ def select_route(
     exists once legacy is draining or dark (intake), so those owners keep today's routing.
     ``gpu_saturated`` is retired (SCA-5986: overflow is the pump's, never admission's); it is
     accepted and ignored so pinned older intake callers (sync parity tests) still route.
+    The backend-sync upload passes its predecessor sampler explicitly as ``immediate_gpu_overflow``.
     """
     del gpu_saturated
     try:
@@ -249,37 +266,13 @@ def select_route(
             decision = _builtin(language, byok, VendorRouteReason.KILL_SWITCH)
         elif not vendor_eligible or not _in_cohort(uid, vendor_routing_percent(batch_percent)):
             decision = _builtin(language, byok, VendorRouteReason.NOT_IN_COHORT)
-            if vendor_eligible and _in_cohort(uid, vendor_routing_shadow_percent()):
-                _log_shadow(language, byok=byok, uid=uid, served=decision)
         else:
-            decision = _table_decision(language, byok=byok, uid=uid)
+            decision = _table_decision(language, byok=byok, uid=uid, immediate_gpu_overflow=immediate_gpu_overflow)
     except Exception as error:
         logger.error('event=batch_vendor_route outcome=builtin exception_type=%s', type(error).__name__)
         decision = _builtin(language, byok, VendorRouteReason.UNKNOWN)
     metrics.route_decision(decision.selected, decision.reason)
     return decision
-
-
-def _log_shadow(
-    language: str | None,
-    *,
-    byok: bool,
-    uid: str,
-    served: RouteDecision,
-) -> None:
-    """Decision quality for the shadow step: computed, logged without ids, never served."""
-    try:
-        shadow = _table_decision(language, byok=byok, uid=uid)
-    except Exception as error:
-        logger.warning('event=batch_vendor_route_shadow outcome=error exception_type=%s', type(error).__name__)
-        return
-    logger.info(
-        'event=batch_vendor_route_shadow route=%s reason=%s served=%s table=%s',
-        shadow.selected,
-        shadow.reason.value,
-        served.selected,
-        shadow.table_version,
-    )
 
 
 def overflow_vendors(language: str | None) -> tuple[str, ...]:

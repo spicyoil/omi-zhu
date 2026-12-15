@@ -4,7 +4,7 @@ import logging
 from time import monotonic
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
-from threading import Event
+from threading import Event, current_thread
 from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock
 
@@ -28,7 +28,7 @@ from utils.llm.gateway_error_contract import conversation_processing_http_except
 from utils.other.raise_site import raise_site_of
 from utils.other import request_deadline
 from utils.other.from_segments_timing import FromSegmentsTiming
-from utils.other.request_deadline import RequestDeadlineExceeded
+from utils.other.request_deadline import FromSegmentsEnrichmentSaturated, RequestDeadlineExceeded
 from utils.conversations.transcript_hash import transcript_sha256_for_binding
 from utils.conversations.processing_steps import AsyncStep
 from utils.conversations import process_conversation as conversation_pipeline
@@ -726,7 +726,16 @@ def test_client_session_id_stale_claim_is_deleted_and_reprocessed(monkeypatch):
         pytest.param({'legacy': 'unparseable'}, id='incompatible-display-projection'),
     ],
 )
-def test_budget_cut_keeps_claim_and_next_upload_resumes_same_row(monkeypatch, stored_projection):
+@pytest.mark.parametrize(
+    ('first_failure', 'expected_raise_site'),
+    [
+        ('budget', 'request_budget_exhausted'),
+        ('enrichment_saturation', 'from_segments_enrichment_saturated'),
+    ],
+)
+def test_retryable_cut_keeps_claim_and_next_upload_resumes_same_row(
+    monkeypatch, stored_projection, first_failure, expected_raise_site
+):
     row = {}
     process_kwargs = []
     persisted_payloads = []
@@ -760,7 +769,9 @@ def test_budget_cut_keeps_claim_and_next_upload_resumes_same_row(monkeypatch, st
     def process(_uid, _language, conversation, **kwargs):
         process_kwargs.append(kwargs)
         if processor.call_count == 1:
-            raise conversation_processing_http_exception(RequestDeadlineExceeded('budget spent'))
+            if first_failure == 'budget':
+                raise conversation_processing_http_exception(RequestDeadlineExceeded('budget spent'))
+            raise FromSegmentsEnrichmentSaturated('pool full')
         assert conversation.id == row['id']
         assert conversation.transcript_segments[0].text == 'hello world'
         assert conversation.client_processing is None
@@ -793,7 +804,7 @@ def test_budget_cut_keeps_claim_and_next_upload_resumes_same_row(monkeypatch, st
         developer._create_conversation_from_segments('uid1', initial_request)
     assert cut.value.status_code == 503
     assert cut.value.headers == {'Retry-After': '2'}
-    assert raise_site_of(cut.value) == 'request_budget_exhausted'
+    assert raise_site_of(cut.value) == expected_raise_site
     assert row['status'] == ConversationStatus.in_progress
     event.assert_not_called()
     if stored_projection.get('schema_version') == 1:
@@ -851,8 +862,18 @@ def test_budget_cut_keeps_claim_and_next_upload_resumes_same_row(monkeypatch, st
     event.assert_called_once_with('conversation_created', client_kind='ios', app_build='12574', uid='uid1')
 
 
-@pytest.mark.parametrize('mode', ['off', 'serve'])
-async def test_ios_notes_continue_after_http_deadline_and_same_row_replays(monkeypatch, segment_api_app, caplog, mode):
+@pytest.mark.parametrize(
+    ('mode', 'platform', 'source', 'client_kind'),
+    [
+        ('off', 'ios', 'phone', 'mobile_ios'),
+        ('off', 'macos', 'desktop', 'desktop_macos'),
+        ('serve', 'ios', 'phone', 'mobile_ios'),
+        ('serve', 'macos', 'desktop', 'desktop_macos'),
+    ],
+)
+async def test_notes_continue_after_http_deadline_and_same_row_replays(
+    monkeypatch, segment_api_app, caplog, mode, platform, source, client_kind
+):
     row = {}
     entered_notes = Event()
     release_notes = Event()
@@ -878,9 +899,12 @@ async def test_ios_notes_continue_after_http_deadline_and_same_row_replays(monke
         row.update(payload)
         return True
 
+    worker_threads: list[str] = []
+
     def process(_uid, _language, conversation, **kwargs):
         # The actual notes mount uses this cap. The injected provider needs
         # more time than the HTTP deadline, even for a replay of this request.
+        worker_threads.append(current_thread().name)
         assert request_deadline.capped_deadline_seconds(180.0) == 180.0
         assert conversation.transcript_segments[0].text == _segment()['text']
 
@@ -915,9 +939,9 @@ async def test_ios_notes_continue_after_http_deadline_and_same_row_replays(monke
         finished.set()
 
     monkeypatch.setattr(developer, 'record_product_event', record_event)
-    body = _request(source='phone', client_session_id='ondevice-test').model_dump(mode='json')
+    body = _request(source=source, client_session_id='ondevice-test').model_dump(mode='json')
     path = '/v1/conversations/from-segments'
-    headers = {'X-App-Platform': 'ios', 'X-App-Build': '12574'}
+    headers = {'X-App-Platform': platform, 'X-App-Build': '12574'}
 
     start_background_task = developer.start_background_task
 
@@ -954,7 +978,9 @@ async def test_ios_notes_continue_after_http_deadline_and_same_row_replays(monke
     assert row['status'] == ConversationStatus.completed
     claim.assert_called_once()
     processor.assert_called_once()
-    event.assert_called_once_with('conversation_created', client_kind='mobile_ios', app_build='12574', uid='uid1')
+    if mode == 'off':
+        assert worker_threads and worker_threads[0].startswith(f'{platform}-from-segments')
+    event.assert_called_once_with('conversation_created', client_kind=client_kind, app_build='12574', uid='uid1')
     rollback.assert_not_called()
     delete.assert_not_called()
     assert [
@@ -987,6 +1013,7 @@ async def test_ios_notes_continue_after_http_deadline_and_same_row_replays(monke
         'phase',
         'client_kind',
         'keyed',
+        'continued',
         'http_status',
         'http_finished_ms',
         'intake_finished_ms',
@@ -997,7 +1024,8 @@ async def test_ios_notes_continue_after_http_deadline_and_same_row_replays(monke
         'worker_finished_ms',
     }
     assert all(entry.keys() <= allowed_fields for entry in timing_entries)
-    assert all(entry['client_kind'] == 'mobile_ios' and entry['keyed'] is True for entry in timing_entries)
+    assert all(entry['client_kind'] == client_kind and entry['keyed'] is True for entry in timing_entries)
+    assert all(entry['continued'] is (mode == 'serve') for entry in timing_entries)
 
 
 def test_timing_emits_closed_label_and_one_http_entry_when_worker_finishes_first(caplog):
@@ -1012,6 +1040,7 @@ def test_timing_emits_closed_label_and_one_http_entry_when_worker_finishes_first
     assert record.phase == 'http'
     assert record.client_kind == 'unknown'
     assert record.keyed is False
+    assert record.continued is False
     assert record.persisted_ms <= record.worker_finished_ms <= record.http_finished_ms
     assert 'untrusted-platform' not in record.getMessage()
 
@@ -1163,8 +1192,9 @@ async def test_eight_waiting_ios_continuations_do_not_starve_a_keyed_android_upl
         ('off', 'admission_budget', 'request_budget_exhausted'),
     ],
 )
-def test_ios_retryable_cut_retains_claim_and_fast_retry_returns_completed(
-    monkeypatch, segment_api_client, caplog, mode, failure, raise_site
+@pytest.mark.parametrize(('platform', 'source'), [('ios', 'phone'), ('macos', 'desktop')])
+def test_retryable_cut_retains_claim_and_fast_retry_returns_completed(
+    monkeypatch, segment_api_client, caplog, mode, failure, raise_site, platform, source
 ):
     row = {}
     session = 'ondevice-provider-timeout'
@@ -1240,9 +1270,9 @@ def test_ios_retryable_cut_retains_claim_and_fast_retry_returns_completed(
     )
 
     path = '/v1/conversations/from-segments'
-    headers = {'X-App-Platform': 'ios'}
+    headers = {'X-App-Platform': platform}
     first = segment_api_client.post(
-        path, headers=headers, json=_request(source='phone', client_session_id=session).model_dump(mode='json')
+        path, headers=headers, json=_request(source=source, client_session_id=session).model_dump(mode='json')
     )
     assert first.status_code == 503
     assert first.headers['Retry-After'] == '2'
@@ -1252,11 +1282,12 @@ def test_ios_retryable_cut_retains_claim_and_fast_retry_returns_completed(
         for record in caplog.records
         if getattr(record, 'event', None) == 'from_segments_503'
     ]
-    assert attributions == [(raise_site, 'timeout')]
+    failure_class = 'request_budget_exhausted' if failure == 'admission_budget' else 'timeout'
+    assert attributions == [(raise_site, failure_class)]
     assert not any('synthetic' in record.getMessage() or record.exc_info for record in caplog.records)
 
     replay = _request(
-        source='phone', client_session_id=session, transcript_segments=[{**_segment(), 'text': 'retry payload'}]
+        source=source, client_session_id=session, transcript_segments=[{**_segment(), 'text': 'retry payload'}]
     )
     retry = segment_api_client.post(path, headers=headers, json=replay.model_dump(mode='json'))
     assert retry.status_code == 200
@@ -1269,9 +1300,10 @@ def test_ios_retryable_cut_retains_claim_and_fast_retry_returns_completed(
 
 
 @pytest.mark.parametrize('mode', ['off', 'serve'])
-def test_ios_stale_claim_reuses_transcript_and_fences_takeover(monkeypatch, segment_api_client, mode):
+@pytest.mark.parametrize(('platform', 'source'), [('ios', 'phone'), ('macos', 'desktop')])
+def test_stale_claim_reuses_transcript_and_fences_takeover(monkeypatch, segment_api_client, mode, platform, source):
     session = 'ondevice-stale-claim'
-    request = _request(source='phone', client_session_id=session)
+    request = _request(source=source, client_session_id=session)
     conversation_id = developer._from_segments_conversation_id('uid1', session)
     old = datetime.now(timezone.utc) - timedelta(minutes=25)
     metadata = {'from_segments_client_session_id': session, 'from_segments_claimed_at': old}
@@ -1280,7 +1312,7 @@ def test_ios_stale_claim_reuses_transcript_and_fences_takeover(monkeypatch, segm
         'created_at': request.started_at,
         'started_at': request.started_at,
         'finished_at': request.finished_at,
-        'source': 'phone',
+        'source': source,
         'status': 'processing',
         'structured': {},
         'transcript_segments': [_segment()],
@@ -1300,7 +1332,7 @@ def test_ios_stale_claim_reuses_transcript_and_fences_takeover(monkeypatch, segm
         return segment_api_client.post(
             '/v1/conversations/from-segments',
             json=request.model_dump(mode='json'),
-            headers={'X-App-Platform': 'ios'},
+            headers={'X-App-Platform': platform},
         )
 
     assert upload().status_code == 503
@@ -1364,7 +1396,8 @@ def test_client_session_id_claim_is_released_when_processing_fails(monkeypatch):
     delete.assert_called_once_with('uid1', expected_id)
 
 
-def test_from_segments_returns_byok_rate_limit_and_releases_idempotent_claim(monkeypatch):
+@pytest.mark.parametrize('headers', [{}, {'X-App-Platform': 'macos'}], ids=['default', 'macos'])
+def test_from_segments_returns_byok_rate_limit_and_releases_idempotent_claim(monkeypatch, headers):
     """Typed processing errors retain the existing idempotent cleanup path."""
     expected_id = developer._from_segments_conversation_id('uid1', 'byok-rate-limited-session')
     delete = MagicMock()
@@ -1395,6 +1428,7 @@ def test_from_segments_returns_byok_rate_limit_and_releases_idempotent_claim(mon
     app.dependency_overrides[developer.get_current_user_uid] = lambda: 'uid1'
     response = TestClient(app).post(
         '/v1/conversations/from-segments',
+        headers=headers,
         json=_request(client_session_id='byok-rate-limited-session').model_dump(mode='json'),
     )
 
@@ -1405,6 +1439,64 @@ def test_from_segments_returns_byok_rate_limit_and_releases_idempotent_claim(mon
         == 'The configured provider account is rate limited. Please retry later or check its limits.'
     )
     delete.assert_called_once_with('uid1', expected_id)
+
+
+async def test_saturated_macos_executor_answers_503_without_claim_and_does_not_block_ios(monkeypatch, segment_api_app):
+    """A full macOS worker pool returns 503 with no claim and never holds up iOS."""
+    entered = Event()
+    release = Event()
+    claims: list[str] = []
+    monkeypatch.setenv(developer.FROM_SEGMENTS_CONTINUED_PROCESSING_MODE_ENV, 'off')
+    monkeypatch.setattr(request_deadline, 'FROM_SEGMENTS_REQUEST_BUDGET_SECONDS', 0.6)
+    monkeypatch.setattr(conversations_db, 'get_conversation', lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        developer.lifecycle_service,
+        'create_processing_conversation',
+        lambda _uid, payload, *, idempotent: (claims.append(payload['id']), True)[1],
+    )
+    monkeypatch.setattr(developer.lifecycle_service, 'persist_processed_conversation', lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(developer, 'record_product_event', MagicMock())
+
+    def process(_uid, _language, conversation, **_kwargs):
+        if getattr(conversation.source, 'value', conversation.source) == 'desktop':
+            entered.set()
+            release.wait(5)
+        conversation.status = ConversationStatus.completed
+        return conversation
+
+    monkeypatch.setattr(developer, 'process_conversation', process)
+    with MonitoredThreadPoolExecutor(
+        name='test_macos_saturated', max_workers=1, max_queue_size=0, wait_on_saturation=True
+    ) as tiny_mac_pool:
+        monkeypatch.setitem(developer.BACKGROUND_FROM_SEGMENTS_EXECUTORS, 'desktop_macos', tiny_mac_pool)
+        async with AsyncClient(transport=ASGITransport(app=segment_api_app), base_url='http://test') as client:
+            first_mac = asyncio.create_task(
+                client.post(
+                    '/v1/conversations/from-segments',
+                    headers={'X-App-Platform': 'macos'},
+                    json=_request(source='desktop', client_session_id='mac-slot-holder').model_dump(mode='json'),
+                )
+            )
+            try:
+                assert await asyncio.to_thread(entered.wait, 5)
+                ios_resp = await client.post(
+                    '/v1/conversations/from-segments',
+                    headers={'X-App-Platform': 'ios'},
+                    json=_request(source='phone', client_session_id='ios-independent').model_dump(mode='json'),
+                )
+                assert ios_resp.status_code == 200
+                assert ios_resp.json()['status'] == 'completed'
+
+                second_mac = await client.post(
+                    '/v1/conversations/from-segments',
+                    headers={'X-App-Platform': 'macos'},
+                    json=_request(source='desktop', client_session_id='mac-overflow').model_dump(mode='json'),
+                )
+                assert second_mac.status_code == 503
+                assert developer._from_segments_conversation_id('uid1', 'mac-overflow') not in claims
+            finally:
+                release.set()
+                await first_mac
 
 
 def test_client_session_id_atomic_claim_winner_processes_once(monkeypatch):
@@ -1455,6 +1547,99 @@ def test_from_segments_renews_processing_lease_during_live_processing(monkeypatc
     developer._create_conversation_from_segments('uid1', _request(client_session_id='local-session-lease'))
 
     assert lease_renewed.is_set()
+
+
+def _upload_with_bad_segments(**overrides):
+    segments = [
+        {'text': 'early', 'speaker': 'SPEAKER_00', 'is_user': True, 'start': -0.4, 'end': 0.6},
+        {'text': 'instant', 'speaker': 'SPEAKER_01', 'is_user': False, 'start': 2.0, 'end': 2.0},
+        {'text': '   ', 'speaker': 'SPEAKER_01', 'is_user': False, 'start': 3.0, 'end': 4.0},
+        {'text': 'fine', 'speaker': 'SPEAKER_00', 'is_user': True, 'start': 5.0, 'end': 6.5},
+        {'text': 'backwards', 'speaker': 'SPEAKER_00', 'is_user': True, 'start': 9.0, 'end': 8.0},
+    ]
+    body = _request(transcript_segments=segments, client_session_id='stuck-recording').model_dump(mode='json')
+    return {**body, **overrides}
+
+
+@pytest.fixture
+def captured_uploads(monkeypatch):
+    captured = []
+    monkeypatch.setattr(conversations_db, 'get_conversation', MagicMock(return_value=None))
+    monkeypatch.setattr(developer.lifecycle_service, 'create_processing_conversation', MagicMock(return_value=True))
+    monkeypatch.setattr(developer.lifecycle_service, 'persist_processed_conversation', MagicMock())
+    monkeypatch.setattr(
+        developer,
+        'resolve_client_device_from_request',
+        lambda _request: SimpleNamespace(client_device_id=None, platform=None),
+    )
+
+    def process(_uid, _language, conversation, **_kwargs):
+        captured.append(conversation)
+        conversation.status = ConversationStatus.completed
+        return conversation
+
+    monkeypatch.setattr(developer, 'process_conversation', process)
+    return captured
+
+
+def test_first_party_upload_lands_when_some_segments_are_unusable(captured_uploads, segment_api_client, caplog):
+    """Devices hold the only copy and resend the same bytes, so one bad segment kept a recording out for weeks."""
+    with caplog.at_level(logging.WARNING, logger='routers.developer_segments'):
+        response = segment_api_client.post('/v1/conversations/from-segments', json=_upload_with_bad_segments())
+
+    assert response.status_code == 200, response.text
+    conversation = captured_uploads[0]
+    assert [(s.text, s.start, s.end) for s in conversation.transcript_segments] == [
+        ('early', 0.0, 0.6),
+        ('instant', 2.0, 2.1),
+        ('fine', 5.0, 6.5),
+        ('backwards', 9.0, 9.1),
+    ]
+    assert conversation.created_at == conversation.started_at == NOW
+    line = next(r.getMessage() for r in caplog.records if 'from_segments_repaired' in r.getMessage())
+    assert 'segments=5 kept=4 end_not_after_start=2 negative_start=1 empty_text=1 finished_at=0' in line
+    assert 'instant' not in line and 'uid1' not in line and 'stuck-recording' not in line
+
+
+def test_first_party_upload_recalculates_an_end_that_is_not_after_the_start(captured_uploads, segment_api_client):
+    response = segment_api_client.post(
+        '/v1/conversations/from-segments', json=_upload_with_bad_segments(finished_at=NOW.isoformat())
+    )
+
+    assert response.status_code == 200, response.text
+    assert captured_uploads[0].started_at == NOW
+    assert captured_uploads[0].finished_at == NOW + timedelta(seconds=9.1)
+
+
+def test_upload_without_any_text_is_still_refused(captured_uploads, segment_api_client):
+    blank = [{**_segment(), 'text': ' '}]
+    response = segment_api_client.post(
+        '/v1/conversations/from-segments', json=_upload_with_bad_segments(transcript_segments=blank)
+    )
+
+    assert response.status_code == 422
+    assert captured_uploads == []
+
+
+def test_public_api_still_reports_an_unusable_segment(captured_uploads, segment_api_client):
+    response = segment_api_client.post('/v1/dev/user/conversations/from-segments', json=_upload_with_bad_segments())
+
+    assert response.status_code == 422
+    assert captured_uploads == []
+
+
+def test_repair_keeps_capture_ranges_aligned_and_leaves_valid_uploads_alone():
+    valid = _request()
+    assert developer.developer_segments.repair_segments(valid, 'desktop_macos') is valid
+
+    request = _request(
+        transcript_segments=[{**_segment(), 'text': ''}, _segment()],
+        capture_key={'capture_root': 'root'},
+        capture_segment_ranges=[{'start': 0, 'end': 10}, {'start': 10, 'end': 20}],
+    )
+    repaired = developer.developer_segments.repair_segments(request, 'desktop_macos')
+    assert [r.start for r in repaired.capture_segment_ranges] == [10]
+    assert len(repaired.transcript_segments) == 1
 
 
 def test_from_segments_rejects_timezone_naive_timestamps_with_422():
@@ -1996,58 +2181,29 @@ def test_idempotent_hit_without_new_context_writes_nothing(monkeypatch):
     assert writes == []
 
 
-def test_http_continuation_assembles_one_recording_and_retry_never_creates_another(monkeypatch, segment_api_client):
-    """Exercise actual routing, request validation, assembly and existing admission ownership."""
-    from routers import developer_segments as intake
-    from tests.unit.fixtures.strict_firestore_transaction import StrictFirestore
-
-    store = StrictFirestore()
-    monkeypatch.setenv(intake.CONTINUATION_FLAG_KEY, 'serve')
-    monkeypatch.setattr(intake.firestore, 'transactional', lambda fn: fn)
-    monkeypatch.setattr(intake, 'get_firestore_client', lambda: store)
-    monkeypatch.setattr(intake.encryption, 'encrypt', lambda value, owner: value)
-    monkeypatch.setattr(intake.encryption, 'decrypt', lambda value, owner: value)
-    monkeypatch.setattr(intake, 'purge_chunks', lambda *args: None)
-    persisted = {}
-    processed = []
-
-    def get(_owner, conversation_id, **kwargs):
-        return persisted.get(conversation_id)
-
-    def persist(_owner, row):
-        persisted[row['id']] = row
-
-    def process(_owner, _language, conversation, **kwargs):
-        processed.append(conversation)
-        conversation.status = ConversationStatus.completed
-        return conversation
-
-    monkeypatch.setattr(conversations_db, 'get_conversation', get)
-    monkeypatch.setattr(developer.lifecycle_service, 'create_processing_conversation', MagicMock(return_value=True))
-    monkeypatch.setattr(developer.lifecycle_service, 'persist_processed_conversation', persist)
-    monkeypatch.setattr(developer, 'process_conversation', process)
-    replies = []
-    bodies = []
-    for index, count in enumerate([500, 500, 1]):
+def test_http_continuation_chunk_is_refused_and_never_processed(monkeypatch, segment_api_client):
+    """Chunked continuation uploads are retired: the 409 the server gave while the mode was off."""
+    processed = MagicMock()
+    monkeypatch.setattr(developer, 'process_conversation', processed)
+    monkeypatch.setattr(conversations_db, 'get_conversation', MagicMock(return_value=None))
+    for index in range(2):
         body = _request(
             client_session_id='synthetic-continuation',
             chunk_index=index,
-            chunk_count=3,
+            chunk_count=2,
             finished_at=NOW + timedelta(hours=1),
-            transcript_segments=[
-                {**_segment(), 'speaker_id': position % 2, 'start': float(position), 'end': float(position) + 0.5}
-                for position in range(index * 500, index * 500 + count)
-            ],
         ).model_dump(mode='json')
-        bodies.append(body)
         reply = segment_api_client.post('/v1/conversations/from-segments', json=body)
-        assert reply.status_code == 200
-        replies.append(reply.json())
-    assert len({reply['id'] for reply in replies}) == 1
-    assert [reply['status'] for reply in replies] == ['processing', 'processing', 'completed']
-    assert len(processed) == 1
-    assert len(processed[0].transcript_segments) == 1001
-    retry = segment_api_client.post('/v1/conversations/from-segments', json=bodies[-1])
-    assert retry.status_code == 200
-    assert retry.json()['id'] == replies[-1]['id']
-    assert len(processed) == 1
+        assert reply.status_code == 409
+        assert reply.json()['detail'] == 'Continuation uploads are not enabled'
+    processed.assert_not_called()
+
+
+def test_continuation_chunk_for_a_deleted_conversation_still_acknowledges_deletion(monkeypatch):
+    monkeypatch.setattr(developer.conversation_tombstones, 'is_deleted', lambda uid, cid: True)
+    request = _request(
+        client_session_id='deleted-session', chunk_index=0, chunk_count=2, finished_at=NOW + timedelta(hours=1)
+    )
+    response = developer._create_conversation_from_segments('uid1', request)
+    assert response.status == 'deleted'
+    assert response.id == developer._from_segments_conversation_id('uid1', 'deleted-session')
