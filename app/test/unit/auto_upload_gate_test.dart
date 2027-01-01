@@ -98,12 +98,12 @@ void main() {
       });
     });
 
-    test('custom provider: off with the reason, and no provider name or key', () async {
+    test('custom provider: uploads stay on, and no provider name or key', () async {
       await _prefs(_stt('deepgramLive', apiKey: 'secret-key-value'));
       final fields = autoUploadDiagnosticsFields();
       expect(fields, {
         'transcription_mode': 'custom_provider',
-        'automatic_upload': {'enabled': false, 'off_reason': 'custom_transcription_provider'},
+        'automatic_upload': {'enabled': true, 'off_reason': null},
       });
       final text = jsonEncode(fields).toLowerCase();
       expect(text.contains('deepgram'), isFalse);

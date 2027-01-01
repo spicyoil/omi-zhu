@@ -101,3 +101,21 @@ Prod `applicationId` stays `com.friend.ios.arm`, the launcher label stays Omi Zh
 The phone drain is still upstream's seal/custody pipeline. The batch drain and the single-WAL drain call `ArmOfflineUploader`. A file is marked synced and `_deleteWal` removes the phone copy only after HTTP 200 with `stored: true` and a matching sha256. Unconfirmed files stay `miss`. Confirmed files are not given an Omi `jobId`. `onRecordingUploadAccepted` is not called from those drains. Omi's sync rate limiter does not skip the ARM drain, and Omi's out-of-minutes fence does not skip it either. Leftover `uploaded` rows are reported missing to the reconciler. `uploadLocalFilesV2` and `fetchSyncJobStatus` still throw. Capture-commit audits still run, but they do not mark a phone file synced or record `serverAudio`. Transcript coverage does not release an uploadable phone copy. Custom STT does not disable offline auto-sync. Ring pull, device discover, and sealed upload still wait for Wi-Fi/Ethernet or charging.
 
 Pendant mute haptic (3 short) and unmute haptic (1 short) stayed, including the stabilized pulse timing. ARM conversation cards, Home transcripts by date, the detail page, and local ARM search stayed on top of upstream's Home layout. Bounded realtime STT stayed beside upstream's polling retry and request-size cap. App version in `app/pubspec.yaml` after the merge: `1.0.543+992`.
+
+### 2027-01-01 — upstream `ec3f58d3e5e26392ed0983e95c4f0742de13ca35`
+
+Upstream `main` was 12251 commits ahead of `1b25e9aa60`. Fork `main` fast-forwarded to that commit and was pushed.
+
+The unpushed compile fix for the stray brace in `PurePollingSocket.disconnect()` was committed on `zhu` first. `zhu` then merged upstream with a merge commit. Git conflicts were:
+
+- `app/lib/pages/conversations/conversations_page.dart`
+- `app/lib/pages/conversations/home/home_model.dart`
+- `app/lib/services/capture/capture_controller.dart`
+- `app/lib/services/capture/capture_coordinator.dart`
+- `app/lib/services/sockets/pure_polling.dart`
+- `app/lib/services/wals/capture_committed_custody.dart`
+- `app/lib/services/wals/local_wal_sync.dart`
+
+Prod `applicationId` stays `com.friend.ios.arm`, the launcher label stays Omi Zhu, and the auth callback scheme stays `omi-arm`. Offline recordings still upload only through `ArmOfflineUploader`. A file is deleted from the phone only after HTTP 200 with `stored: true` and a matching sha256. Capture-commit still does not record `serverAudio` or release the phone copy. Custom STT does not disable offline auto-sync.
+
+Upstream moved pendant mute into `capture_pendant_mute.dart` and now asks the pendant first on reconnect. The mute haptic stayed on the person's own Pause/Resume write. Home keeps ARM conversation cards beside upstream's older-notes row. Bounded realtime STT stayed beside upstream's single-flight polling drain and stop timeout. App version in `app/pubspec.yaml` after the merge: `1.0.543+992`.
