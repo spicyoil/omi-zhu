@@ -798,7 +798,6 @@ class PurePollingSocket implements IPureSocket {
         if (!await _flushBuffer(force: true)) break;
       }
     }
-    }
     onDeviceUsage?.flush();
 
     _connectionGeneration++;
