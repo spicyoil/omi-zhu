@@ -47,7 +47,8 @@ def test_voice_work_rule_separates_tool_instructions_from_self_commitments():
 def test_voice_work_rule_reaches_only_voice_work_notes(kind):
     rules = quality_levers.notes_inputs(card(**({'kind': kind} if kind else {})))['quality_rules']
     assert (VOICE_WORK_ACTION_ITEM_RULE in rules) is (kind == 'voice_work')
-    assert (followups_section.VOICE_WORK_FOLLOWUPS_RULE.strip() in rules) is (kind == 'voice_work')
+    # Dictation to an agent gets no follow-ups section at all (CONVERSATIONS_V3_FOLLOWUPS_SKIP_DICTATION).
+    assert followups_section.VOICE_WORK_FOLLOWUPS_RULE.strip() not in rules
 
 
 def _short_tasks_prompt(monkeypatch, kind, reply):
@@ -134,7 +135,7 @@ def test_short_tasks_anchors_relative_times_and_stores_due_at_in_utc(monkeypatch
     'fields, expected',
     [
         ({'kind': 'conversation'}, True),
-        ({'kind': 'voice_work'}, True),
+        ({'kind': 'voice_work'}, False),
         ({}, True),
         ({'kind': 'media'}, False),
         ({'kind': 'background'}, False),
@@ -230,9 +231,7 @@ class _CaptureModel:
 
 
 def _notes(monkeypatch, reply, *, language_code='en', output_language_code='en', transcript_body='', **extra):
-    from utils.llm import conversation_processing, notes_packet
-
-    monkeypatch.setattr(notes_packet, 'notes_prompt_time', lambda: START)
+    from utils.llm import conversation_processing
 
     @asynccontextmanager
     async def passthrough(model):
@@ -261,11 +260,10 @@ def _notes(monkeypatch, reply, *, language_code='en', output_language_code='en',
 
 
 @pytest.mark.parametrize(
-    ('packet_mode', 'output_language_code'),
-    [('off', 'en'), ('serve', 'en'), pytest.param('off', 'multi', id='invalid-output-language-falls-back-to-english')],
+    'output_language_code',
+    ['en', pytest.param('multi', id='invalid-output-language-falls-back-to-english')],
 )
-def test_notes_carry_the_rule_and_produce_no_task_rows(monkeypatch, packet_mode, output_language_code):
-    monkeypatch.setenv('NOTES_PACKET_V2_MODE', packet_mode)
+def test_notes_carry_the_rule_and_produce_no_task_rows(monkeypatch, output_language_code):
     bullets = '\n'.join(f'- Check item {n}' for n in range(7)) + '\n- You owe a reply'
     reply = {
         'title': 'Supplier review',
@@ -341,7 +339,6 @@ def test_non_english_output_omits_followups_rule_and_drops_section(monkeypatch):
         'action_items': [],
         'events': [],
     }
-    monkeypatch.setenv('NOTES_PACKET_V2_MODE', 'serve')
     messages, structured = _notes(
         monkeypatch,
         reply,
@@ -357,7 +354,6 @@ def test_non_english_output_omits_followups_rule_and_drops_section(monkeypatch):
 
 
 def test_end_to_end_notes_pass_prefix_transcript_and_clear_overview_if_only_followups_removed(monkeypatch):
-    monkeypatch.setenv('NOTES_PACKET_V2_MODE', 'serve')
     reply = {
         'title': 'Invoice review',
         'overview': 'You should follow up with PhantomCorp.',

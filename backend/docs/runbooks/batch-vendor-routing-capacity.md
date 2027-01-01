@@ -161,7 +161,7 @@ Current operator checklist:
    the pool's total minimum 6,
    the Deployment strategy RollingUpdate with `maxSurge: 0`, and at least 6 Ready
    on-demand L4 nodes. If workers are Pending on an L4 stockout, a roll still keeps
-   its nodes, but prefer to wait: a hung drain holds that slot for up to 1500 s, and
+   its nodes, but prefer to wait: a hung drain holds that slot for up to 480 s, and
    a rollout that waits for every desired replica does not finish while a worker is Pending.
 2. Use the preserve-live path for image rolls. For a full Helm roll, check the
    rendered HPA ceiling against the pool's total maximum before applying it.
@@ -172,6 +172,49 @@ Current operator checklist:
    Helm preserve the live replica count during an outage.
 3. Use the current chart's scale-in policy. The older sizing, prices,
    recommendations and scale-in procedures below are dated evidence only.
+
+### Self-adjusting scheduled floor (2026-12-22)
+
+The third batch HPA signal, `omi_batch_pipeline_scheduled_floor_replicas`, holds a
+weekday floor (Mon-Fri 08:00Z to Tue-Sat 04:00Z) and an off-peak floor. The static
+values are 10 and 6. David approved a measured floor on 2026-12-22 (SCA-5987):
+
+- `omi-batch-gpu-auto-floor` under `additionalPrometheusRulesMap` in
+  `charts/monitoring/kube-prometheus-stack/prod_omi_monitoring_values.yaml` records HPA
+  demand in L4 workers every 5 minutes. Each floor is the 7-day p95 of its own hours,
+  clamped to 4-14 on weekdays and 3-8 off-peak. The 0.56 HPA target is the only headroom.
+- The adapter reads `omi:batch_gpu_auto_floor_replicas`. While that series is absent or
+  15 minutes old, or its hours have under 24 h of samples, the floor is 10 or 6.
+
+**Limits to know before trusting it:**
+
+- **The window is shorter than 7 days.** Prometheus drops data at 80 GB. The replica the
+  adapter reads held 5.0 days on 2026-12-22. At 5 days the off-peak half has under 24 h of
+  samples from Saturday 00:00Z to 12:00Z, so Saturday starts at 6.
+- **It follows a holiday down.** Mon 2026-12-21 alone would give 6. The first normal
+  Monday after a quiet week starts from the quiet week's floor. Before that Monday, go
+  back to the static floor (below).
+- **A saturated backlog reads as demand.** With a full queue the signal grows with the
+  fleet (GMP, week of 2026-12-07: p95 13 with 12 workers, 20-21 on the two days the
+  ceiling was 24). The clamp is what bounds it.
+- **A floor above the HPA maximum does nothing.** The live maximum was 12 on 2026-12-22,
+  so 13 and 14 hold 12 workers until the pool maximum and then the HPA maximum are raised.
+
+**Holiday rollout:** install the recording rules first: dispatch
+`gcp_cloud_run_metrics_egress.yml` from `main` with `environment=prod`, `scope=all`,
+`import_grafana=false`, `adapter_only=false`. It does not touch the adapter. Switch
+the adapter only after a normal weekday is in the window (2027-01-05 to 2027-01-08).
+
+**Back to the static floor:** remove the `omi-batch-gpu-auto-floor` entry from
+`additionalPrometheusRulesMap`, merge, and dispatch the same workflow with the same inputs.
+Helm deletes the PrometheusRule and the adapter answers 10 or 6 within 15 minutes, with no
+HPA, adapter or pod change. Restoring the entry resumes from the samples already recorded.
+
+Alerts in `alerts/batch-gpu-capacity.json`: `omi-batch-gpu-ramp-pending` (Pending worker
+in the weekday ramp), `omi-batch-gpu-fresh-wait-rising` (fresh first-lease p95 over 102 s)
+and `omi-batch-gpu-floor-at-cap` (weekday floor at 14 for 2 h). The wait alert is
+agent-tier and silent on Telegram, because it fired 8 times in a 5-day replay. The other two
+reach Telegram.
 
 ### Earlier four-worker sizing (2026-11-01)
 
@@ -583,6 +626,63 @@ Watch: `omi_batch_pipeline_vendor_gpu_overflow_active`,
 the Modulate audio-hours gauge against its cap. Rollback:
 `BATCH_VENDOR_OVERFLOW_ENABLED=false` keeps vendor routing but stops overflow;
 routing percent → 0 stops both.
+
+## Cohere GPU lane
+
+SCA-11819. `workerd` can send vendor audio to our own Cohere GPU pool first. It is dark until the Omi flag store
+has an active `batch_cohere_lane` rule and manual migration `031_cohere_route.sql` is installed.
+
+**What enters.** A Go Batch upload that Python already gave to Soniox or Modulate, with speech measured by the edge
+VAD, in a declared `ja`, `ko`, `zh`, `ar` or `vi`. Undeclared languages, `yue`, `zh-HK` and `zh-MO` stay with the
+vendor, because the model answers a language it does not know with invented text. GPU (Parakeet) chunks and native
+recordings never enter.
+
+**What leaves.** The chunk goes back to the vendor Python chose, as an ordinary first send with its two sends, when:
+
+| Reason (`omi_go_batch_cohere_fallback_total`) | When |
+|---|---|
+| `queue_wait` | No worker was granted the chunk within 5 minutes of its arrival, or it is longer than the worker accepts |
+| `worker_failure`, `released` | The worker reported a failure or gave granted work back |
+| `lease_expired` | The worker disappeared after its grant |
+| `empty` | The model found no words in audio with measured speech |
+| `lane_off` | The rule was deactivated while the chunk waited |
+
+New audio skips the lane (`omi_go_batch_cohere_decisions_total`) while no worker has pulled for 2 minutes
+(`unhealthy`), after 5 failures in a row for 5 minutes (`breaker`), or while a chunk has waited 2.5 minutes (`backlog`).
+
+**Turn on.** Release owns these steps. Keep the rule inactive until the worker is ready.
+
+1. Review the migration plan and outstanding manual migrations. Apply `031_cohere_route.sql` with
+   the merged build's manual `workerd migrate` path and verify the checksum in `schema_sessionstore`.
+   The additive installer skips it. Do not run the SQL alone.
+2. Roll every workerd pod after migration. Each checks for 031 at startup. Verify running image digests.
+3. Create `batch-cohere-pool` (g2-standard-8, one L4 per node, 1 to 2 nodes, taint
+   `omi.ai/batch-cohere=true:NoSchedule`). Install the two scrape jobs, adapter rules and alerts.
+4. Dispatch `gcp_diarizer.yml` in standard mode with service `batch-pipeline-worker-cohere` and the
+   merged SHA. For development set the environment variable `COHERE_DEV_WORKERD_URL` in GitHub to
+   the HTTPS origin of the dev intake. Use synthetic audio. Verify MPS, startup, health, CJK clocks,
+   peak memory, a failed request returning to its vendor and scale-up before production.
+5. Dispatch for prod. Verify the running image ID matches the published worker digest, probes on
+   port 8080 pass, the worker pulls only Cohere and both HPA metrics have samples. Port 8000 is pod-local.
+6. Allowlist canary owners before expanding the percentage. For each of ja, ko, zh, ar and vi check
+   admission, completion, readable speaker segments, fallback and queue age. Check silence and excluded
+   languages stay out. Stop and deactivate on missing speech, wrong-route claims or invalid clocks.
+
+**Turn off.** Deactivate the rule. Admission stops and the queue moves to the vendors within about a minute. Setting
+the rule to 0% only stops admission. Work a GPU holds finishes there.
+
+**Roll workerd back** only with the rule inactive and this read-only count at zero. An older build marks a Cohere
+chunk failed when its worker is lost, and never claims or moves a waiting one.
+
+```sql
+SELECT count(*) FROM session_chunks WHERE route='cohere' AND state IN ('pending','reserved');
+```
+
+**Scaling.** One to two replicas. The HPA adds the second when the oldest chunk has waited 60 seconds or the GPU chain
+is busy more than 70% of the time. An L4 node can take longer than the 5 minutes a chunk waits, so the vendors carry
+the start of a peak. Both limits are starting points until the L4 qualification gives a measured throughput.
+
+**Tickets.** `omi-go-batch-cohere-fallback-rate-high`, `-queue-age-high`, `-pool-not-ready` and `-vram-high`.
 
 ## Plays
 

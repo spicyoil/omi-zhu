@@ -64,6 +64,7 @@ class MemoryL1Reason(StrEnum):
     NOISE = 'noise'
     SHORT_OWNER_SPEECH = 'short_owner_speech'
     VOICE_WORK = 'voice_work'
+    INACTIVE_OWNER = 'inactive_owner'
     UNKNOWN = 'unknown'
 
 
@@ -74,9 +75,16 @@ class MemoryGateReason(StrEnum):
     DUPLICATE = 'duplicate'
     SPEC = 'spec'
     UNCORROBORATED_IDENTITY = 'uncorroborated_identity'
+    NON_OWNER_BIOGRAPHY = 'non_owner_biography'
     CLAIM_DUPLICATE = 'claim_duplicate'
     CLAIM_CONFLICT = 'claim_conflict'
     UNKNOWN = 'unknown'
+
+
+class SmartMergeSkipReason(StrEnum):
+    UNKNOWN = 'unknown'
+    OFFER = 'removed_parts_offer'
+    WRITE = 'removed_parts_write'
 
 
 class CalendarLinkReason(StrEnum):
@@ -85,6 +93,14 @@ class CalendarLinkReason(StrEnum):
     AMBIENT = 'ambient'
     REMOTE_UNRELATED = 'remote_unrelated'
     UNKNOWN = 'unknown'
+
+
+class HistoricalKeywordSearchOutcome(StrEnum):
+    UNKNOWN = 'unknown'
+    EMPTY = 'empty'
+    NO_MATCH = 'no_match'
+    MATCH = 'match'
+    ERROR = 'error'
 
 
 class NotesQualityRepairReason(StrEnum):
@@ -213,7 +229,6 @@ class AppReviewConfigReason(StrEnum):
     UNKNOWN = 'unknown'
     CREDENTIALS_UNAVAILABLE = 'credentials_unavailable'
     STORE_API_ERROR = 'store_api_error'
-    RECONCILIATION_REPAIR = 'reconciliation_repair'
     LIVE_HIDE_CLEARED = 'live_hide_cleared'
     SUBMISSION_TOKEN_UNAVAILABLE = 'submission_token_unavailable'
     SUBMISSION_TOKEN_REJECTED = 'submission_token_rejected'
@@ -310,6 +325,12 @@ class UploadTraceGateReason(StrEnum):
     OTHER = 'other'
 
 
+class ReturnedRecordingOutcome(StrEnum):
+    UNKNOWN = 'unknown'
+    NEW = 'new'
+    REPEAT = 'repeat'
+
+
 class SyncProcessingHoldOutcome(StrEnum):
     UNKNOWN = 'unknown'
     QUIET_WAIT = 'quiet_wait'
@@ -360,8 +381,6 @@ class PersonVoiceQualityReason(StrEnum):
 
 
 class RecordingRotationOutcome(StrEnum):
-    """Disposition of one listen v3 recording rotation step."""
-
     UNKNOWN = 'unknown'
     ROTATED = 'rotated'
     SAME_ROW = 'same_row'
@@ -373,6 +392,7 @@ class RecordingRotationOutcome(StrEnum):
     POINTER_FAILED = 'pointer_failed'
     SKIPPED_PRODUCER = 'skipped_producer'
     SUCCESSOR_KEPT = 'successor_kept'
+    ATTEMPT_LIMIT = 'attempt_limit'
 
 
 class StaleRecoveryOutcome(StrEnum):
@@ -439,7 +459,18 @@ class ConsumerReason(StrEnum):
     LEASE_HELD = 'lease_held'
     EMPTY_OUTPUT_BLOCKED = 'empty_output_blocked'
     V3_CUSTODY_CONFLICT = 'v3_custody_conflict'
+    SUMMARY_CLAIM_TOO_LARGE = 'summary_claim_too_large'
     TRANSCRIPT_UNREADABLE = 'transcript_unreadable'
+    LATE_WORDS_OFF = 'late_words_off'
+
+
+class LateNotesSkipReason(StrEnum):
+    """Why an extra notes run for late words was not made."""
+
+    UNKNOWN = 'unknown'
+    LIMIT = 'limit'
+    UNREADABLE = 'unreadable'
+    EXPIRED = 'expired'
 
 
 class RampReason(StrEnum):
@@ -471,6 +502,45 @@ class HeldRecoverySkipOutcome(StrEnum):
     TEXT_OUT_OF_SCOPE = 'text_out_of_scope'
     # Intended: Free owners never recover (David, 2026-11-01). Kept out of the recovery gate.
     NOT_PAID = 'not_paid'
+
+
+class HeldReplayRefusalReason(StrEnum):
+    UNKNOWN = 'unknown'
+    CLAIM = 'claim'
+    CUT = 'cut'
+    TRANSFERRED = 'transferred'
+    ERASURE = 'erasure'
+
+
+class HeldLiveGapOutcome(StrEnum):
+    """Whether the live lane that owns a refused held file already stored the same minutes."""
+
+    UNKNOWN = 'unknown'
+    COVERED = 'covered'
+    PARTLY = 'partly'
+    # Under 20% of the file: nobody has these words.
+    MISSING = 'missing'
+    NOT_CLOSED = 'not_closed'
+    GONE = 'gone'
+    ON_HOLD = 'on_hold'
+    # A partial or discarded recording, no stored-audio spans, or a failed read.
+    UNPROVEN = 'unproven'
+
+
+class TemporaryFileReason(StrEnum):
+    """One attempt to protect or erase a chat voice message or an import archive that did not go the normal way."""
+
+    UNKNOWN = 'unknown'
+    # At upload.
+    PROTECTED = 'protected'  # The owner is under a legal hold.
+    UNVERIFIED = 'unverified'  # The hold could not be read: the file expires later instead.
+    UNPROTECTED = 'unprotected'  # The protection failed or could not be confirmed.
+    # The erase left the file.
+    HOLD = 'hold'
+    BUSY = 'busy'
+    NO_OWNER = 'no_owner'
+    NO_GENERATION = 'no_generation'
+    OTHER = 'other'
 
 
 class BacklogChoiceOutcome(StrEnum):
@@ -593,6 +663,7 @@ class AdmissionHoldReason(StrEnum):
     BUDGET_EXHAUSTED = 'budget_exhausted'
     ALLOWANCE_UNAVAILABLE = 'allowance_unavailable'
     ACCESS_DENIED = 'access_denied'
+    SERVER_TEXT_OFF = 'server_text_off'
     # The upload intake is gone and the unit has no positive duration of its own: nothing can price it.
     INTAKE_MISSING = 'intake_missing'
 
@@ -677,6 +748,7 @@ class SyncPlaybackAudioFilesOutcome(StrEnum):
     HELD = 'held'
     GONE = 'gone'
     NO_CHUNKS = 'no_chunks'
+    TOO_LARGE = 'too_large'
     ERROR = 'error'
 
 
@@ -799,6 +871,19 @@ class VendorHoldOutcome(StrEnum):
     REDRIVEN = 'redriven'
     REROUTED_GPU = 'rerouted_gpu'
     RELEASED = 'released'
+
+
+class DispatchRefusalReason(StrEnum):
+    """Why no byte of a unit's audio may be sent to a vendor (``..._vendor_dispatch_blocked_total{outcome}``).
+
+    ``deleted`` is final for the unit; the others wait and check again. The Go sender uses the same values.
+    """
+
+    UNKNOWN = 'unknown'
+    DELETED = 'deleted'
+    SPAN_OVERLAP = 'span_overlap'
+    SPAN_UNKNOWN = 'span_unknown'
+    UNAVAILABLE = 'unavailable'
 
 
 class LiveSttReason(StrEnum):
@@ -1156,6 +1241,33 @@ class BatchCleanupObjectOutcome(StrEnum):
     FAILED = 'failed'
 
 
+class SuperwallRevenueOutcome(StrEnum):
+    """``omi_superwall_revenue_events_total{outcome}``: what became of a custom store event of a
+    Superwall-sold Stripe subscription (utils/superwall_revenue.py)."""
+
+    UNKNOWN = 'unknown'
+    # Sent: Superwall's answer per event.
+    ACCEPTED = 'accepted'
+    REJECTED = 'rejected'
+    # A first report left to its Cloud Task, or sent at once because the task could not be scheduled.
+    HELD = 'held'
+    HOLD_UNAVAILABLE = 'hold_unavailable'
+    # Not sent.
+    SEND_FAILED = 'send_failed'
+    STRIPE_READ_FAILED = 'stripe_read_failed'
+    REPORT_ERROR = 'report_error'
+    # A marked event that builds no custom store event, and why.
+    NOT_REPORTED = 'not_reported'
+    UNMARKED = 'unmarked'
+    MISSING_UID = 'missing_uid'
+    UNKNOWN_PLAN = 'unknown_plan'
+    PARTIAL_REFUND = 'partial_refund'
+    REFUND_NOT_CURRENT_PERIOD = 'refund_not_current_period'
+    UNSUPPORTED_INVOICE = 'unsupported_invoice'
+    CONTEXT_MISSING = 'context_missing'
+    MALFORMED = 'malformed'
+
+
 class SummaryAutoRetryOutcome(StrEnum):
     """``omi_summary_auto_retry_total{outcome}``: one per automatic summary retry sweep row (SCA-6950)."""
 
@@ -1269,6 +1381,7 @@ class ChatResponseFailureReason(StrEnum):
     UNKNOWN = 'unknown'
     IDLE_TIMEOUT = 'idle_timeout'
     SETUP_TIMEOUT = 'setup_timeout'
+    SETUP_FAILURE = 'setup_failure'
     TIMEOUT = 'timeout'
     PROVIDER_ERROR = 'provider_error'
     PROVIDER_REFUSAL = 'provider_refusal'
@@ -1279,6 +1392,22 @@ class ChatResponseFailureReason(StrEnum):
     AGENT_TOOL_BUDGET = 'agent_tool_budget'
     AGENT_TOKEN_BUDGET = 'agent_token_budget'
     TOOL_SAFETY_STOP = 'tool_safety_stop'
+
+
+class ListenProducerWaitOutcome(StrEnum):
+    """``omi_listen_producer_wait_total{outcome}``: how a returning phone's wait for its recording ended (SCA-9435)."""
+
+    UNKNOWN = 'unknown'
+    CLAIMED = 'claimed'  # the old connection let go
+    NEW_RECORDING = 'new_recording'  # the recording had ended
+    IN_USE = 'in_use'  # the old connection still gets sound
+    OVERLAP = 'overlap'  # another connection stored sound meanwhile, which the packets held back could repeat
+    NO_ANSWER = 'no_answer'  # the old connection counts as open, and its process never answered
+    STILL_STORING = 'still_storing'  # it answered, but had not finished storing its sound in time
+    PHONE_LEFT = 'phone_left'
+    DRAINING = 'draining'
+    FULL = 'full'
+    ERROR = 'error'
 
 
 class ListenNoAudioCloseReason(StrEnum):
@@ -1295,6 +1424,7 @@ class ListenNoAudioCloseReason(StrEnum):
 _CHAT_STAGED_FAILURE_REASONS: dict[str, ChatResponseFailureReason] = {
     'idle_timeout': ChatResponseFailureReason.IDLE_TIMEOUT,
     'setup_timeout': ChatResponseFailureReason.SETUP_TIMEOUT,
+    'setup_failure': ChatResponseFailureReason.SETUP_FAILURE,
     'empty_answer': ChatResponseFailureReason.EMPTY_ANSWER,
     'provider_refusal': ChatResponseFailureReason.PROVIDER_REFUSAL,
     'stream_failure': ChatResponseFailureReason.STREAM_FAILURE,
@@ -1307,6 +1437,8 @@ _CHAT_STAGED_FAILURE_REASONS: dict[str, ChatResponseFailureReason] = {
 # Exception class names that reach callback_data['error'] as type(error).__name__.
 _CHAT_EXCEPTION_FAILURE_REASONS: dict[str, ChatResponseFailureReason] = {
     'TimeoutError': ChatResponseFailureReason.TIMEOUT,
+    'TimeoutException': ChatResponseFailureReason.TIMEOUT,
+    'DeadlineExceeded': ChatResponseFailureReason.TIMEOUT,
     'APITimeoutError': ChatResponseFailureReason.TIMEOUT,
     'ConnectTimeout': ChatResponseFailureReason.TIMEOUT,
     'ReadTimeout': ChatResponseFailureReason.TIMEOUT,
@@ -1318,12 +1450,24 @@ _CHAT_EXCEPTION_FAILURE_REASONS: dict[str, ChatResponseFailureReason] = {
     'AuthenticationError': ChatResponseFailureReason.PROVIDER_ERROR,
     'BadRequestError': ChatResponseFailureReason.PROVIDER_ERROR,
     'InternalServerError': ChatResponseFailureReason.PROVIDER_ERROR,
+    'OverloadedError': ChatResponseFailureReason.PROVIDER_ERROR,
     'RateLimitError': ChatResponseFailureReason.PROVIDER_ERROR,
+    'HTTPStatusError': ChatResponseFailureReason.PROVIDER_ERROR,
+    'TransportError': ChatResponseFailureReason.PROVIDER_ERROR,
+    'NetworkError': ChatResponseFailureReason.PROVIDER_ERROR,
+    'ProtocolError': ChatResponseFailureReason.PROVIDER_ERROR,
+    'ProxyError': ChatResponseFailureReason.PROVIDER_ERROR,
+    'DecodingError': ChatResponseFailureReason.PROVIDER_ERROR,
     'ConnectError': ChatResponseFailureReason.PROVIDER_ERROR,
     'ReadError': ChatResponseFailureReason.PROVIDER_ERROR,
     'RemoteProtocolError': ChatResponseFailureReason.PROVIDER_ERROR,
     'WriteError': ChatResponseFailureReason.PROVIDER_ERROR,
 }
+_CHAT_STAGE_PREFIX_DEFAULTS: tuple[tuple[str, ChatResponseFailureReason], ...] = (
+    ('provider_', ChatResponseFailureReason.PROVIDER_ERROR),
+    ('setup_', ChatResponseFailureReason.SETUP_FAILURE),
+    ('stream_', ChatResponseFailureReason.STREAM_FAILURE),
+)
 _EXCEPTION_CLASS_NAME = re.compile(r'[A-Z][A-Za-z0-9_]{0,79}')
 
 
@@ -1333,11 +1477,15 @@ def chat_response_failure_reason(staged: object) -> ChatResponseFailureReason:
         return ChatResponseFailureReason.UNKNOWN
     if staged in _CHAT_STAGED_FAILURE_REASONS:
         return _CHAT_STAGED_FAILURE_REASONS[staged]
-    # The agent runners prefix provider exception classes before staging them.
-    if staged.startswith('provider_'):
-        error_type = exception_class_name(staged)
-        if error_type is not None:
-            return _CHAT_EXCEPTION_FAILURE_REASONS.get(error_type, ChatResponseFailureReason.PROVIDER_ERROR)
+    # Stage-prefixed exception classes preserve the stage reason when not a known timeout/provider class.
+    for prefix, stage_default in _CHAT_STAGE_PREFIX_DEFAULTS:
+        if staged.startswith(prefix):
+            error_type = exception_class_name(staged)
+            if error_type is not None:
+                mapped = _CHAT_EXCEPTION_FAILURE_REASONS.get(error_type)
+                if prefix == 'setup_' and mapped is ChatResponseFailureReason.TIMEOUT:
+                    return ChatResponseFailureReason.SETUP_TIMEOUT
+                return mapped or stage_default
     return _CHAT_EXCEPTION_FAILURE_REASONS.get(staged, ChatResponseFailureReason.UNKNOWN)
 
 
@@ -1355,6 +1503,15 @@ class BackgroundSttResumeOutcome(StrEnum):
     UNKNOWN = 'unknown'
     OPENED = 'opened'
     UNAVAILABLE = 'unavailable'
+
+
+class BackgroundSttCustodyOutcome(StrEnum):
+    """``omi_listen_background_stt_finalized_captures_total{outcome}``: first terminal receipt of a paused capture (SCA-3656)."""
+
+    UNKNOWN = 'unknown'
+    GO_CLAIMED = 'go_claimed'
+    PYTHON_FALLBACK_FRESH = 'python_fallback_fresh'
+    PYTHON_FALLBACK_EXISTING = 'python_fallback_existing'
 
 
 class BatchRealtimeWebhookOutcome(StrEnum):
@@ -1411,10 +1568,33 @@ class SpeakerLabelRerunOutcome(StrEnum):
     SKIPPED_SPLIT_BY_FINAL_PASS = 'skipped_split_by_final_pass'
 
 
+class ChatBudgetSynthesisReason(StrEnum):
+    """``omi_chat_budget_synthesis_total{reason,outcome}``: why bounded final synthesis ran (SCA-7928)."""
+
+    UNKNOWN = 'unknown'
+    TURN_BUDGET = 'turn_budget'
+    TOOL_BUDGET = 'tool_budget'
+
+
+class TranscriptRecallMissOutcome(StrEnum):
+    """``omi_chat_transcript_recall_miss_total{outcome}``: what was sent after a literal search missed."""
+
+    UNKNOWN = 'unknown'
+    ANSWERED_OTHER_EVIDENCE = 'answered_other_evidence'
+    HONEST_NOT_FOUND = 'honest_not_found'
+    UNKNOWN_SOURCE = 'unknown_source'
+    BLANKED_LINE = 'blanked_line'
+    FIXED_SENTENCE = 'fixed_sentence'
+
+
 def exception_class_name(value: object) -> str | None:
-    """Extract the exception class from a bare or provider-prefixed chat error."""
+    """Extract the exception class from a bare or stage-prefixed chat error."""
     if isinstance(value, str):
-        error_type = value.removeprefix('provider_')
+        error_type = value
+        for prefix, _ in _CHAT_STAGE_PREFIX_DEFAULTS:
+            if error_type.startswith(prefix):
+                error_type = error_type.removeprefix(prefix)
+                break
         if _EXCEPTION_CLASS_NAME.fullmatch(error_type):
             return error_type
     return None

@@ -25,6 +25,7 @@ type Ports struct {
 	Privacy  Privacy
 	Storage  Storage
 	Billing  Billing
+	Budget   BudgetAuthority
 	Data     Data
 	Tasks    Tasks
 	Export   Exporter
@@ -88,7 +89,23 @@ func limited(name string, n int, d time.Duration) apix.RateLimit {
 
 // Unit declares all policies without mounting or opening connections.
 func Unit(p Ports) apix.Unit {
+	if p.Budget == nil {
+		p.Budget = p.Billing
+	}
 	return unit(p, audioRoutes{p.Billing, p.Tasks})
+}
+
+// MigrationName selects only the authenticated batch migration endpoint.
+const MigrationName = "user-migration"
+
+// MigrationUnit leaves every unrelated tail route unmounted.
+func MigrationUnit(privacy Privacy) apix.Unit {
+	u := Unit(Ports{Privacy: privacy})
+	u.Name = MigrationName
+	u.Routes = slices.DeleteFunc(u.Routes, func(r apix.Route) bool {
+		return r.Pattern != "/v1/users/migration/batch-requests"
+	})
+	return u
 }
 
 // AudioUnit exposes only the two full-mode audio routes. Other tail routes
@@ -269,6 +286,9 @@ func (p Ports) sample(ctx context.Context, c call, in input) (output, error) {
 	if filename == "" || filename == "." || filename == ".." {
 		return output{}, Refuse(404, "Sample not found")
 	}
+	if sampleID, sent := query(in, "sample_id"); sent && sampleID != filename {
+		return output{}, Refuse(409, "Sample list changed")
+	}
 	if err = p.Storage.Speech(ctx, c, id, filename); err != nil {
 		return output{}, err
 	}
@@ -287,4 +307,15 @@ func (p Ports) export(ctx context.Context, c call, in input) (output, error) {
 	}
 	fn, err := p.Export.Prepare(ctx, c, stream)
 	return output{Header: headers, StreamWithCall: fn}, err
+}
+
+// BudgetUnit selects only the two capability-gated choice routes.
+func BudgetUnit(p Ports) apix.Unit {
+	u := Unit(p)
+	u.Name = "budget-choice"
+	u.Routes = slices.DeleteFunc(u.Routes, func(r apix.Route) bool { return r.Pattern != "/v1/users/budget-choice" })
+	for i := range u.Routes {
+		u.Routes[i].Policy.AuthActivity = apix.AuthWithActivityHooks
+	}
+	return u
 }

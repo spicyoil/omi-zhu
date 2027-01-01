@@ -66,6 +66,19 @@ def test_staging_enrichment_routes_to_its_queue_on_backend_sync(composer):
         assert env['ENRICHMENT_TASKS_OIDC_AUDIENCE']['value'] == handler
 
 
+def test_staging_import_jobs_routes_to_its_queue_on_backend_integration(composer):
+    services = composer.compose_staging(inputs=INPUTS)['cloud_run']['services']
+    for name in ('backend', 'backend-integration'):
+        env = services[name]['env']
+        assert env['IMPORT_JOBS_TASKS_QUEUE']['value'] == 'staging-import-jobs', name
+        handler = env['IMPORT_JOBS_HANDLER_URL']['value']
+        assert handler.startswith('https://backend-integration-staging-') and handler.endswith(
+            '/v2/internal/imports/limitless/run'
+        ), name
+    for name in ('backend-sync', 'backend-sync-backfill'):
+        assert 'IMPORT_JOBS_TASKS_QUEUE' not in services[name]['env'], name
+
+
 def test_staging_services_idle_at_min_zero_after_right_sizing(composer):
     # 2026-10-24 right-sizing (lead's live change, mirrored): staging idles at min 0
     # everywhere. The serving loop (reconcile, projection, recovery) still runs only
@@ -306,7 +319,7 @@ def test_worker_post_render_env_sources_and_probe(tmp_path):
     env_file.write_text(
         "JOBSTORE_MODE: shadow\nJOBSTORE_PW:\n  secretKeyRef: {name: staging-jobstore, key: password}\n"
     )
-    entries = render._env_entries(env_file, ['BATCH_PIPELINE_ASR_LEFT_CONTEXT_SECONDS=8'])
+    entries = render._env_entries(env_file, ['BATCH_PIPELINE_ASR_LEFT_CONTEXT_UNITS=8'])
     (doc,) = render.patch([_worker_doc()], entries, 'staging-asrctx-probe')
     container = doc['spec']['template']['spec']['containers'][0]
     env = {e['name']: e for e in container['env']}
@@ -315,7 +328,7 @@ def test_worker_post_render_env_sources_and_probe(tmp_path):
         'name': 'JOBSTORE_PW',
         'valueFrom': {'secretKeyRef': {'name': 'staging-jobstore', 'key': 'password'}},
     }
-    assert env['BATCH_PIPELINE_ASR_LEFT_CONTEXT_SECONDS']['value'] == '8'
+    assert env['BATCH_PIPELINE_ASR_LEFT_CONTEXT_UNITS']['value'] == '8'
     assert container['command'] == ['python', '/asrctx-probe/asrctx_probe.py']
 
 

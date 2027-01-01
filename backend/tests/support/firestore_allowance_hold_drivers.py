@@ -90,6 +90,11 @@ def entries():
             domains={'store': stores},
             base={'owner_key': 'synthetic-owner-hash'},
         ),
+        DriverEntry(
+            'database.batch_pipeline_store.held_replay_sample',
+            domains={'namespace': namespaces},
+            neutrals={'now': (1800000000.0, 'one day of refusal marks')},
+        ),
         DriverEntry('database.batch_pipeline_store.allowance_held_count', domains={'namespace': namespaces}),
         DriverEntry('database.batch_pipeline_allowance_migration.counts', domains={'store': stores}),
         DriverEntry(
@@ -102,17 +107,6 @@ def entries():
             },
             trials=2,
             setup=seed_checkpoint,
-        ),
-        DriverEntry(
-            'utils.batch_pipeline.allowance_legacy_release.firestore_held_page',
-            domains={'store': stores, 'after': [None, [1.0, 'previous']]},
-            base={'owner_key': 'synthetic-owner-hash'},
-            neutrals={'limit': (100, 'page bound only')},
-        ),
-        DriverEntry(
-            'utils.batch_pipeline.allowance_legacy_release.firestore_owner_page',
-            domains={'store': stores, 'after': [None, 'previous-owner']},
-            neutrals={'limit': (20, 'page bound only')},
         ),
         CoveredByEntry(
             'database.batch_pipeline_allowance_migration.candidates',

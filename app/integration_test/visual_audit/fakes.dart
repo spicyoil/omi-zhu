@@ -171,6 +171,8 @@ class AuditDeviceProvider extends ChangeNotifier implements DeviceProvider {
   @override
   BtDevice? get pairedDevice => device;
   @override
+  BtDevice? get accountPairedDevice => device;
+  @override
   BtDevice? get capabilityNormalizedDevice => device;
   @override
   bool get hasRememberedDevice => device?.id.isNotEmpty ?? false;
@@ -182,6 +184,8 @@ class AuditDeviceProvider extends ChangeNotifier implements DeviceProvider {
 
   @override
   bool get batteryReadingStuck => false;
+  @override
+  bool get awaitingFirstBatteryReading => false;
   @override
   BatteryHideReason? get batteryHideReason => null;
   @override
@@ -200,6 +204,8 @@ class AuditDeviceProvider extends ChangeNotifier implements DeviceProvider {
   SyncHealthEvaluation? get syncHealth => null;
   @override
   String get latestStableFirmwareVersion => '';
+  @override
+  bool get offersStableFirmwareRollback => false;
   @override
   String get currentFirmwareVersion => 'Unknown';
   @override
@@ -301,7 +307,11 @@ class InertAddAppProvider extends AddAppProvider {
   }
 
   @override
-  Future<void> getAppCapabilities() async {}
+  Future<void> getAppCapabilities() async {
+    // Without any, the form is held back as "not loaded".
+    capabilities = [AppCapability(title: 'Chat', id: 'chat')];
+  }
+
   @override
   Future<void> getPaymentPlans() async {}
 }

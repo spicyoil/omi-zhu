@@ -3,9 +3,10 @@ package userstail
 import (
 	"context"
 	"encoding/json"
-	"math"
+	"errors"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -19,6 +20,11 @@ type Client struct{ Platform, Build, Version, Identity, Region string }
 type Billing interface {
 	Subscription(context.Context, apix.Call, Client) (Subscription, error)
 	Quota(context.Context, apix.Call, string) (Quota, error)
+	BudgetAuthority
+}
+
+// BudgetAuthority resolves the server cohort and current transcription allowance.
+type BudgetAuthority interface {
 	Admitted(context.Context, apix.Call) (bool, error)
 	Allowance(context.Context, apix.Call, string) (managed bool, reason string, err error)
 }
@@ -39,13 +45,65 @@ type Quota struct {
 }
 
 func (p Ports) quota(ctx context.Context, c call, in input) (output, error) {
-	q, err := p.Billing.Quota(ctx, c, in.Header("X-App-Platform"))
-	q.Percent = 0
-	if q.Limit != nil && *q.Limit > 0 {
-		q.Percent = min(100, math.RoundToEven(10000*q.Used / *q.Limit)/100)
+	return quotaHandler(p.Billing)(ctx, c, in)
+}
+
+// QuotaReader reads the customer project's desktop chat snapshot, unrounded.
+type QuotaReader interface {
+	Quota(context.Context, apix.Call, string) (Quota, error)
+}
+
+// quotaWire is ChatUsageQuota as FastAPI serializes it: whole floats keep ".0", and
+// chat_at_cap and uses_shared_budget are omitted when inactive.
+type quotaWire struct {
+	Plan    string      `json:"plan"`
+	Type    string      `json:"plan_type"`
+	Unit    string      `json:"unit"`
+	Used    apix.Float  `json:"used"`
+	Limit   *apix.Float `json:"limit"`
+	Percent apix.Float  `json:"percent"`
+	Allowed bool        `json:"allowed"`
+	Reset   *int64      `json:"reset_at"`
+	Overage bool        `json:"is_overage_plan"`
+	Cap     any         `json:"chat_at_cap,omitempty"`
+	Shared  bool        `json:"uses_shared_budget,omitempty"`
+}
+
+// quotaHandler rounds as routers/users.py get_user_chat_usage_quota does: percent
+// from the unrounded use, capped at 100, then the use to four places.
+func quotaHandler(q QuotaReader) apix.HandlerFunc {
+	return func(ctx context.Context, c call, in input) (output, error) {
+		v, err := q.Quota(ctx, c, in.Header("X-App-Platform"))
+		var refusal *apix.Error
+		switch {
+		case err == nil:
+		case errors.As(err, &refusal), errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+			return output{}, err
+		default:
+			// Python has no handler for a malformed row or a failed read: Starlette's plain 500.
+			return output{}, &apix.Error{Status: 500, Reason: "tail_refusal", Raw: []byte("Internal Server Error"),
+				Header: map[string]string{"Content-Type": "text/plain; charset=utf-8"}}
+		}
+		w := quotaWire{Plan: v.Plan, Type: v.Type, Unit: v.Unit, Used: apix.Float(pyRound(v.Used, 4)), Allowed: v.Allowed,
+			Reset: v.Reset, Overage: v.Overage, Cap: v.Cap, Shared: v.Shared}
+		if v.Limit != nil {
+			limit := apix.Float(*v.Limit)
+			w.Limit = &limit
+			if *v.Limit > 0 {
+				w.Percent = apix.Float(min(100, pyRound(100*v.Used / *v.Limit, 2)))
+			}
+		}
+		return output{Body: w}, nil
 	}
-	q.Used = math.RoundToEven(q.Used*10000) / 10000
-	return output{Body: q}, err
+}
+
+// pyRound is Python's round(x, places): the correctly rounded decimal, ties to even.
+func pyRound(x float64, places int) float64 {
+	r, err := strconv.ParseFloat(strconv.FormatFloat(x, 'f', places, 64), 64)
+	if err != nil {
+		return x
+	}
+	return r
 }
 
 // AudioSubscription resolves the owner-scoped subscription read.
@@ -133,7 +191,7 @@ func (p Ports) admit(ctx context.Context, c call, in input) (string, error) {
 	if in.Header("X-Omi-Held-Content") != "1" {
 		return "", denied
 	}
-	allowed, err := p.Billing.Admitted(ctx, c)
+	allowed, err := p.Budget.Admitted(ctx, c)
 	if err != nil {
 		return "", err
 	}
@@ -144,7 +202,7 @@ func (p Ports) admit(ctx context.Context, c call, in input) (string, error) {
 }
 
 func exhausted(reason string) bool {
-	return reason == "plan_allowance_exhausted" || reason == "usage_budget_exhausted"
+	return reason == "plan_allowance_exhausted"
 }
 
 func (p Ports) choice(ctx context.Context, c call, in input) (output, error) {
@@ -152,7 +210,7 @@ func (p Ports) choice(ctx context.Context, c call, in input) (output, error) {
 	if err != nil {
 		return output{}, err
 	}
-	managed, reason, err := p.Billing.Allowance(ctx, c, in.Header("X-App-Platform"))
+	managed, reason, err := p.Budget.Allowance(ctx, c, in.Header("X-App-Platform"))
 	if err != nil {
 		return output{}, err
 	}
@@ -180,15 +238,14 @@ func (p Ports) putChoice(ctx context.Context, c call, in input) (output, error) 
 	if err != nil {
 		return output{}, err
 	}
-	var v Choice
-	var fields map[string]json.RawMessage
-	if !strict(in.Body, &v) || json.Unmarshal(in.Body, &fields) != nil || fields["period"] == nil || string(fields["period"]) == "null" || string(fields["dont_ask_again"]) == "null" || (v.Value != "on_device" && v.Value != "upgrade") {
-		return output{}, invalid("body", "choice")
+	v, bad := decodeChoice(in.Body)
+	if bad != nil {
+		return output{}, bad
 	}
 	if v.Period != period {
 		return output{}, Refuse(409, "budget_period_changed")
 	}
-	_, reason, err := p.Billing.Allowance(ctx, c, in.Header("X-App-Platform"))
+	_, reason, err := p.Budget.Allowance(ctx, c, in.Header("X-App-Platform"))
 	if err != nil {
 		return output{}, err
 	}
@@ -245,4 +302,51 @@ func (p Ports) surface(ctx context.Context, c call, in input) (output, error) {
 		err = p.Tasks.Promote(ctx, c)
 	}
 	return output{Body: object{"status": "ok"}}, err
+}
+
+func decodeChoice(body []byte) (Choice, *apix.Error) {
+	var raw any
+	if len(body) > 0 && json.Unmarshal(body, &raw) != nil {
+		return Choice{}, apix.BadJSON(0)
+	}
+	fields, ok := raw.(object)
+	if !ok {
+		issue := apix.Issue{Type: "missing", Loc: []any{"body"}, Msg: "Field required", Input: raw}
+		if raw != nil {
+			issue.Type = "model_attributes_type"
+			issue.Msg = "Input should be a valid dictionary or object to extract fields from"
+		}
+		return Choice{}, apix.Invalid(issue)
+	}
+	var issues []apix.Issue
+	add := func(k, kind, msg string, v any) {
+		issues = append(issues, apix.Issue{Type: kind, Loc: []any{"body", k}, Msg: msg, Input: v})
+	}
+	period, isString := fields["period"].(string)
+	if _, found := fields["period"]; !found {
+		add("period", "missing", "Field required", fields)
+	} else if !isString {
+		add("period", "string_type", "Input should be a valid string", fields["period"])
+	}
+	choice, valid := fields["choice"].(string)
+	if _, found := fields["choice"]; !found {
+		add("choice", "missing", "Field required", fields)
+	} else if !valid || choice != "on_device" && choice != "upgrade" {
+		const expected = "'on_device' or 'upgrade'"
+		add("choice", "literal_error", "Input should be "+expected, fields["choice"])
+		issues[len(issues)-1].Context = object{"expected": expected}
+	}
+	dontAsk, isBool := fields["dont_ask_again"].(bool)
+	if _, found := fields["dont_ask_again"]; found && !isBool {
+		add("dont_ask_again", "bool_type", "Input should be a valid boolean", fields["dont_ask_again"])
+	}
+	for k, v := range fields {
+		if k != "period" && k != "choice" && k != "dont_ask_again" {
+			add(k, "extra_forbidden", "Extra inputs are not permitted", v)
+		}
+	}
+	if len(issues) > 0 {
+		return Choice{}, apix.Invalid(issues...)
+	}
+	return Choice{Period: period, Value: choice, DontAsk: dontAsk}, nil
 }

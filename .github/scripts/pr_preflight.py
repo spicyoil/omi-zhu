@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import os
 import shutil
@@ -144,57 +143,6 @@ def select_checks(
     ]
 
 
-def format_failure_class_suggest(payload: dict) -> str:
-    """Render manual failure-class guidance alongside invariant suggestions.
-
-    Failure classes deliberately do not infer a classification from paths or a
-    diff. This formatter therefore supplies the required field and structured
-    choices while making the author-owned decision explicit.
-    """
-    lines = ["## Failure class (fixes)", ""]
-    if not payload.get("requires_declaration"):
-        lines.extend(["No `fix:` commits were detected; no declaration is required.", ""])
-        return "\n".join(lines)
-
-    patch = payload.get("pr_body_patch", {})
-    declaration = (
-        patch.get("text", "Failure-Class: none\n").strip() if isinstance(patch, dict) else "Failure-Class: none"
-    )
-    lines.extend(
-        [
-            declaration,
-            "",
-            "<!-- A `fix:` commit is in this diff. Choose manually: this command does not infer a class from paths or diffs.",
-            "Before opening the PR, inspect a relevant class with `scripts/failure-class explain FC-<slug> --format json`; replace `none` only if an existing class applies (its `family` lists sibling classes to reuse), or use `new` only when no class in the family fits.",
-            _candidate_heading(payload),
-        ]
-    )
-    for candidate in payload.get("advisory_candidates", []):
-        if isinstance(candidate, dict):
-            family = f" [{candidate['family']}]" if candidate.get("family") else ""
-            lines.append(f"- {candidate['id']}{family}: {candidate['violated_contract']}")
-    lines.extend(["-->", ""])
-    return "\n".join(lines)
-
-
-def _candidate_heading(payload: dict) -> str:
-    """Label the candidate list honestly.
-
-    `failure-class prepare` lists the classes whose advisory scope_hints overlap the
-    change, falling back to the whole registry when none match. Calling a narrowed list
-    "Available classes" would imply the others do not apply, which is a classification
-    the CLI does not make.
-    """
-    shown = payload.get("candidates_shown")
-    total = payload.get("candidates_total")
-    if isinstance(shown, int) and isinstance(total, int) and shown < total:
-        return (
-            f"Classes whose scope_hints overlap this change ({shown} of {total}; advisory only "
-            "— run `scripts/failure-class prepare --all-candidates` for the rest):"
-        )
-    return "Available classes:"
-
-
 def resolve_pr_metadata(
     root: Path,
     body_file: Path | None,
@@ -268,13 +216,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--suggest",
         action="store_true",
-        help="Print paste-ready product-invariant and failure-class PR guidance for the diff and exit 0",
+        help="Print paste-ready product-invariant PR guidance for the diff and exit 0",
     )
     parser.add_argument("--root", type=Path)
     return parser.parse_args()
 
 
-def run_local_checks(command: list[str], root: Path, lane: str) -> subprocess.CompletedProcess[str]:
+def run_local_checks(
+    command: list[str], root: Path, lane: str, *, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     """Opt-in POSIX admission; all callers sharing LOCAL_DIR must use the same slot count.
 
     OMI_PREFLIGHT_LOCAL_DIR defaults to the host temp directory's omi-preflight-local.
@@ -285,8 +235,9 @@ def run_local_checks(command: list[str], root: Path, lane: str) -> subprocess.Co
     # Pre-push already has single-flight admission, but direct local invocations bypass it.
     # This optional host-wide slot gate covers that path and is off by default.
     slots_env = os.getenv("OMI_PREFLIGHT_LOCAL_SLOTS")
+    run_kwargs = {"env": env} if env is not None else {}
     if lane != "local" or slots_env is None or os.getenv("GITHUB_ACTIONS") == "true":
-        return subprocess.run(command, cwd=root, check=False)
+        return subprocess.run(command, cwd=root, check=False, **run_kwargs)
     try:
         slots = int(slots_env)
         wait = float(os.getenv("OMI_PREFLIGHT_LOCAL_WAIT", "900"))
@@ -334,7 +285,7 @@ def run_local_checks(command: list[str], root: Path, lane: str) -> subprocess.Co
                     if nice:
                         command = [nice, "-n", "19", *command]
             # Inherit the lock so a killed parent cannot admit work over its live child.
-            return subprocess.run(command, cwd=root, check=False, pass_fds=(fd,))
+            return subprocess.run(command, cwd=root, check=False, pass_fds=(fd,), **run_kwargs)
         finally:
             os.close(fd)
     except (ImportError, OSError, ValueError) as exc:
@@ -393,39 +344,7 @@ def main() -> int:
             )
             if invariants.stdout:
                 print(invariants.stdout, end="")
-            if invariants.returncode:
-                return invariants.returncode
-
-            suggestion_body = temp / "suggest-pr-body.md"
-            suggestion_body.write_text("", encoding="utf-8")
-            failure_classes = run_python_capture(
-                root,
-                "scripts/failure-class",
-                "prepare",
-                "--base",
-                args.base,
-                "--head",
-                args.head,
-                "--pr-body-file",
-                str(suggestion_body),
-                "--format",
-                "json",
-            )
-            if failure_classes.returncode:
-                print("FAIL: failure-class preparation failed.", file=sys.stderr)
-                if failure_classes.stdout:
-                    print(failure_classes.stdout, end="", file=sys.stderr)
-                return failure_classes.returncode
-            try:
-                payload = json.loads(failure_classes.stdout)
-            except json.JSONDecodeError:
-                print(
-                    "FAIL: failure-class preparation returned invalid JSON.",
-                    file=sys.stderr,
-                )
-                return 1
-            print(format_failure_class_suggest(payload), end="")
-            return 0
+            return invariants.returncode
 
         try:
             metadata = resolve_pr_metadata(
@@ -445,6 +364,9 @@ def main() -> int:
 
         body_path = temp / "pr-body.txt"
         body_path.write_text(metadata.body if metadata else "", encoding="utf-8")
+        check_env = os.environ.copy()
+        if metadata and metadata.title:
+            check_env["OMI_PR_TITLE"] = metadata.title
         command = [
             sys.executable,
             ".github/scripts/run_checks.py",
@@ -469,7 +391,7 @@ def main() -> int:
             command.append("--keep-going")
         if skip_changelog:
             command.append("--skip-changelog")
-        result = run_local_checks(command, root, args.lane)
+        result = run_local_checks(command, root, args.lane, env=check_env)
 
     elapsed = time.monotonic() - started
     if result.returncode:

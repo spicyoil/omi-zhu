@@ -102,7 +102,7 @@ def test_kill_switches_restore_legacy_paths(monkeypatch, value):
         ('human', 'Stretch 09:00 to 09:00.\n\nTranscript:\n[L1 09:00] SPEAKER_01: one two three'),
     ]
     assert outline.messages(stretch, timezone.utc, cache_prefix=True) == [
-        ('system', outline.OUTLINE_CACHE_PREFIX),
+        ('system', outline.outline_cache_prefix()),
         ('system', outline.HARD_BOUNDARY_RULE.replace('{silence_boundary}', 'Five minutes')),
         ('human', 'Transcript:\n[L1 09:00] SPEAKER_01: one two three\n\nStretch 09:00 to 09:00.'),
     ]
@@ -190,9 +190,7 @@ class _CaptureModel:
 
 
 def _notes_messages(monkeypatch, **extra):
-    from utils.llm import conversation_processing, notes_packet
-
-    monkeypatch.setattr(notes_packet, 'notes_prompt_time', lambda: START)
+    from utils.llm import conversation_processing
 
     @asynccontextmanager
     async def passthrough(model):
@@ -219,10 +217,8 @@ def _notes_messages(monkeypatch, **extra):
     return model.messages
 
 
-@pytest.mark.parametrize('packet_mode', ['off', 'serve'])
 @pytest.mark.parametrize('is_user,expected', [(False, 'never write second person'), (True, 'other speaker clusters')])
-def test_notes_grounding_uses_volatile_packet(monkeypatch, packet_mode, is_user, expected):
-    monkeypatch.setenv('NOTES_PACKET_V2_MODE', packet_mode)
+def test_notes_grounding_uses_volatile_packet(monkeypatch, is_user, expected):
     conversation = {'transcript_segments': [seg('one two three', is_user=is_user)]}
     baseline = _notes_messages(monkeypatch)
     ruled = _notes_messages(monkeypatch, **quality_levers.notes_inputs(conversation))

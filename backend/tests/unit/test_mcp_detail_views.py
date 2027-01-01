@@ -15,6 +15,8 @@ from utils.mcp_server.handlers import conversations
 from utils.mcp_server.helpers import conversation_card, select_card_fields
 from utils.mcp_server.payloads import tool_response_serialized_chars
 
+pytestmark = pytest.mark.usefixtures('nothing_deleted')
+
 NOW = datetime(2026, 11, 16, tzinfo=timezone.utc)
 OWNER = 'synthetic-owner'
 
@@ -311,10 +313,12 @@ def test_page_counter_records_view_format_position_and_more(stored):
     assert value('get_conversation_by_id', 'transcript', 'segments', 'first', 'true') == before + 1
 
 
-def test_card_reports_state_and_kind_only_where_stored():
+def test_card_reports_state_and_kind_on_every_card():
     legacy = conversation_card(long_conversation(count=2))
     assert legacy['status'] == 'completed' and legacy['duration_seconds'] == 8
-    assert not {'kind', 'shown_on_home', 'summary_covers_through'} & set(legacy)
+    # A card written before conversations v3 is a conversation Home shows.
+    assert (legacy['kind'], legacy['shown_on_home']) == ('conversation', True)
+    assert 'summary_covers_through' not in legacy
     v3 = conversation_card(
         long_conversation(
             count=2, status='in_progress', kind='background', home_hidden=True, summary_covers_through=NOW
@@ -327,7 +331,11 @@ def test_card_reports_state_and_kind_only_where_stored():
         NOW,
     )
     assert 'kind' not in conversation_card(long_conversation(count=2, kind='something-new'))
-    assert select_card_fields(legacy, ['kind', 'status']) == {'id': legacy['id'], 'status': 'completed'}
+    assert select_card_fields(legacy, ['kind', 'status']) == {
+        'id': legacy['id'],
+        'kind': 'conversation',
+        'status': 'completed',
+    }
 
 
 def test_list_cards_without_a_transcript_do_not_guess_duration_from_the_wall_window():

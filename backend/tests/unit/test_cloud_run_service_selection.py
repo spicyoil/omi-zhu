@@ -22,11 +22,10 @@ def step(name):
     return next(s for s in STEPS if s['name'] == name)
 
 
-def render(script):
+def render(script, **overrides):
     values = {
         'inputs.project_id': 'based-hardware',
-        'steps.selected-sync-workers.outputs.count': '',
-        'steps.selected-sync-workers.outputs.revision_max': '60',
+        'steps.selected-sync-revision.outputs.revision_max': '',
         'inputs.admitted_sha': 'a' * 40,
         'inputs.region': 'us-central1',
         'inputs.runtime_env': 'prod',
@@ -42,7 +41,6 @@ def render(script):
         'inputs.integration_image': '',
         'steps.capture-backend-revision.outputs.revision': 'backend-new',
         'steps.capture-backend-sync-revision.outputs.revision': 'backend-sync-new',
-        'steps.sync-backfill.outputs.revision': 'backend-sync-backfill-new',
         'steps.capture-backend-integration-revision.outputs.revision': 'backend-integration-new',
     }
 
@@ -53,7 +51,7 @@ def render(script):
             == "inputs.deploy_profile == 'auto-dev' && 'artifacts/dev-backend-cloud-run-pre-promotion-traffic-snapshot.json' || 'artifacts/backend-cloud-run-pre-promotion-traffic-snapshot.json'"
         ):
             return 'artifacts/backend-cloud-run-pre-promotion-traffic-snapshot.json'
-        return values[key]
+        return {**values, **overrides}[key]
 
     return re.sub(r'\$\{\{(.*?)\}\}', sub, script)
 
@@ -96,47 +94,19 @@ print(json.dumps({'metadata': {'name': n, 'labels': {'serving.knative.dev/servic
         assert seen == [s + '-aabbccd-17-1' for s in selected(service)]
 
 
-@pytest.mark.parametrize(('setting', 'expected'), [(None, '1'), ('1', '1'), ('2', '2'), ('3', None)])
-def test_selected_sync_reads_the_exact_revisions_ingress_worker_count(setting, expected):
-    name = 'backend-sync-incumbent'
-    key = 'OMI_BACKEND_SYNC_WORKERS'
-    revision = {
-        'metadata': {'name': name, 'labels': {'serving.knative.dev/service': 'backend-sync'}},
-        'spec': {
-            'containers': [
-                {'env': [{'name': key, 'value': '2'}]},
-                {
-                    'ports': [{'containerPort': 8080}],
-                    'env': [] if setting is None else [{'name': key, 'value': setting}],
-                },
-            ]
-        },
-    }
-    script = ROOT / 'backend/scripts/selected_sync_workers.py'
-    result = subprocess.run(['python3', '-I', script, name], input=json.dumps(revision), capture_output=True, text=True)
-    assert (result.returncode == 0) == (expected is not None)
-    assert result.stdout.strip() == (expected or '')
-
-
-@pytest.mark.parametrize(
-    ('candidate_count', 'cap', 'allowed'), [('1', '60', True), ('2', '60', False), ('1', '80', False)]
-)
-def test_named_sync_refuses_another_worker_count_or_cap(tmp_path, candidate_count, cap, allowed):
-    verify = step('Verify ${{ inputs.service }} release provenance')['run']
-    script = render(verify.replace('${{ steps.selected-sync-workers.outputs.count }}', '1'))
+@pytest.mark.parametrize(('cap', 'allowed'), [('60', True), ('80', False)])
+def test_named_sync_refuses_another_cap(tmp_path, cap, allowed):
+    script = render(
+        step('Verify ${{ inputs.service }} release provenance')['run'],
+        **{'steps.selected-sync-revision.outputs.revision_max': '60'},
+    )
     fake = tmp_path / 'gcloud'
     fake.write_text('''#!/usr/bin/env python3
 import json, os, sys
 print(json.dumps({
     'metadata': {'name': sys.argv[4], 'labels': {'serving.knative.dev/service': 'backend-sync'},
                  'annotations': {'autoscaling.knative.dev/maxScale': os.environ['CANDIDATE_CAP']}},
-    'spec': {'containers': [
-        {'name': 'collector', 'env': [{'name': 'OMI_BACKEND_SYNC_WORKERS', 'value': '2'}]},
-        {'name': 'app', 'ports': [{'containerPort': 8080}], 'env': [
-            {'name': 'OMI_BACKEND_RELEASE_SHA', 'value': 'a' * 40},
-            {'name': 'OMI_BACKEND_SYNC_WORKERS', 'value': os.environ['CANDIDATE_COUNT']},
-        ]},
-    ]},
+    'spec': {'containers': [{'env': [{'name': 'OMI_BACKEND_RELEASE_SHA', 'value': 'a' * 40}]}]},
 }))
 ''')
     fake.chmod(0o700)
@@ -145,13 +115,12 @@ print(json.dumps({
         PATH=f'{tmp_path}:{os.environ["PATH"]}',
         DEPLOY_CONTROL_SCRIPTS=str(ROOT / 'backend/scripts'),
         SELECTED_CLOUD_RUN_SERVICES='backend-sync',
-        CANDIDATE_COUNT=candidate_count,
         CANDIDATE_CAP=cap,
     )
     result = subprocess.run(['bash', '-c', script], env=env, capture_output=True, text=True)
     assert (result.returncode == 0) == allowed, result.stderr
     if not allowed:
-        assert ('Sync worker count mismatch' if cap == '60' else 'Sync revision maxScale mismatch') in result.stderr
+        assert 'Sync revision maxScale mismatch' in result.stderr
 
 
 @pytest.mark.parametrize(('donor', 'live', 'expected'), [('60', 80, 60), ('80', 60, 60), (None, 80, 80)])
@@ -165,13 +134,16 @@ def test_named_sync_binds_effective_capacity(donor, live, expected):
         },
         'spec': {'containers': [{}]},
     }
-    cmd = ['python3', '-I', ROOT / 'backend/scripts/selected_sync_workers.py', name, '--deployment-max', str(live)]
-    result = subprocess.run(cmd, input=json.dumps(doc), capture_output=True, text=True, check=True)
-    assert result.stdout.splitlines() == [
-        'assignment=OMI_BACKEND_SYNC_WORKERS=1',
-        'count=1',
-        f'revision_max={expected}',
+    cmd = [
+        'python3',
+        '-I',
+        ROOT / 'backend/scripts/selected_sync_max_instances.py',
+        name,
+        '--deployment-max',
+        str(live),
     ]
+    result = subprocess.run(cmd, input=json.dumps(doc), capture_output=True, text=True, check=True)
+    assert result.stdout.splitlines() == [f'revision_max={expected}']
 
 
 def test_every_role_explicitly_stamps_the_admitted_source():
@@ -277,12 +249,12 @@ def test_omitted_image_opt_in_refuses_before_registry_transport(service):
         )
 
 
-def test_global_lock_and_closed_default_remain_unchanged():
+def test_cloud_run_lock_and_closed_default():
     workflow = yaml.safe_load((ROOT / '.github/workflows/gcp_backend.yml').read_text())
     assert workflow['concurrency'] == {
         # Build-only takes a per-commit build group, not the deploy lock (David, 2026-12-01); the
         # immutable Go image publishes take a per-(artifact, commit) group (David, 2026-12-12).
-        'group': "${{ github.event.inputs.environment == 'prod' && github.event.inputs.mode == 'build-only' && format('build-backend-prod-{0}', github.event.inputs.release_sha) || github.event.inputs.environment == 'prod' && (github.event.inputs.mode == 'listend-image-only' || github.event.inputs.mode == 'workerd-image-only' || github.event.inputs.mode == 'apid-image-only') && format('build-{0}-prod-{1}', github.event.inputs.mode, github.event.inputs.release_sha) || github.event.inputs.environment == 'prod' && github.event.inputs.break_glass_lock != 'true' && 'prod-train' || format('deploy-backend-stack-{0}', github.event.inputs.environment) }}",
+        'group': "${{ github.event.inputs.environment == 'prod' && github.event.inputs.mode == 'build-only' && format('build-backend-prod-{0}', github.event.inputs.release_sha) || github.event.inputs.environment == 'prod' && (github.event.inputs.mode == 'listend-image-only' || github.event.inputs.mode == 'workerd-image-only' || github.event.inputs.mode == 'apid-image-only') && format('build-{0}-prod-{1}', github.event.inputs.mode, github.event.inputs.release_sha) || github.event.inputs.environment == 'prod' && (github.event.inputs.mode == 'apid-install' || github.event.inputs.mode == 'apid-rollback') && 'deploy-gke-apid-prod' || github.event.inputs.environment == 'prod' && (github.event.inputs.mode == 'workerd-install' || github.event.inputs.mode == 'workerd-rollback' || github.event.inputs.mode == 'workerd-install-batchshadow' || github.event.inputs.mode == 'workerd-rollback-batchshadow') && 'deploy-gke-workerd-prod' || github.event.inputs.environment == 'prod' && github.event.inputs.break_glass_lock != 'true' && 'deploy-backend-cloud-run-prod' || format('deploy-backend-stack-{0}', github.event.inputs.environment) }}",
         'cancel-in-progress': False,
     }
     assert ACTION['inputs']['cloud_run_service']['default'] == 'all'
@@ -312,17 +284,20 @@ def test_step_census_refuses_an_unclassified_new_step():
     ):
         assert step(name)['if'].startswith("${{ inputs.cloud_run_service == 'backend' &&")
     # The named Sync release reads its recorded predecessor before staging and verifies the candidate before promotion.
-    workers = step('Read worker count from the admitted Sync revision')
+    bound = step('Bind the instance limit to the admitted Sync revision')
     assert (
-        workers['if']
+        bound['if']
         == "${{ inputs.cloud_run_service == 'backend-sync' && inputs.runtime_env == 'prod' && inputs.selected_split_binding == '' }}"
     )
-    assert workers['env']['REVISION'] == '${{ inputs.rollback_revision }}'
+    assert bound['env']['REVISION'] == '${{ inputs.rollback_revision }}'
     assert (
-        'steps.selected-sync-workers.outputs.assignment'
-        in step('Deploy ${{ inputs.service }}-sync to Cloud Run')['with']['env_vars']
+        'steps.selected-sync-revision.outputs.revision_max'
+        in step('Deploy ${{ inputs.service }}-sync to Cloud Run')['with']['flags']
     )
-    assert 'steps.selected-sync-workers.outputs.count' in step('Verify ${{ inputs.service }} release provenance')['run']
+    assert (
+        'steps.selected-sync-revision.outputs.revision_max'
+        in step('Verify ${{ inputs.service }} release provenance')['run']
+    )
     # Only a completed bound promotion publishes a receipt for its selected service.
     receipt = step('Persist completed bound promotion receipt')
     assert "inputs.selected_split_binding != ''" in receipt['if']
@@ -343,7 +318,7 @@ def test_step_census_refuses_an_unclassified_new_step():
     )
     assert (
         hashlib.sha256(json.dumps([s['name'] for s in STEPS]).encode()).hexdigest()
-        == "48f3d2257ceace34424bf3095be113f30306acd96ed791da50d72041804fb27e"
+        == "b7d39da716c9eea900ca6ab949f97a42b8097bc6deb0f92df9274ca95016b863"
     )
 
 
@@ -352,7 +327,6 @@ def test_each_role_writer_requires_its_exact_scope_on_success_failure_and_cancel
     role_steps = {
         'backend': ['deploy-backend', 'attach-backend-gmp-sidecar', 'capture-backend-revision'],
         'backend-sync': ['deploy-backend-sync', 'capture-backend-sync-revision'],
-        'backend-sync-backfill': ['sync-backfill'],
         'backend-integration': ['deploy-backend-integration', 'capture-backend-integration-revision'],
     }
     for role, identifiers in role_steps.items():
@@ -624,8 +598,8 @@ def test_real_sync_routing_step_composes_only_local_expectations(tmp_path):
 
 
 def test_apid_modes_publish_off_the_train_and_install_only_at_weight_zero():
-    """SCA-9016: apid-image-only pushes an immutable image off prod-train; apid-install and
-    apid-rollback mutate GKE under prod-train and can never admit traffic."""
+    """SCA-9016: apid-image-only pushes an immutable image off the deploy locks; apid-install and
+    apid-rollback mutate GKE under apid's own lock and can never admit traffic."""
     workflow = yaml.safe_load((ROOT / '.github/workflows/gcp_backend.yml').read_text())
     inputs = workflow[True]['workflow_dispatch']['inputs']
     assert {'apid-image-only', 'apid-install', 'apid-rollback'} <= set(inputs['mode']['options'])
@@ -634,9 +608,17 @@ def test_apid_modes_publish_off_the_train_and_install_only_at_weight_zero():
     assert len(inputs) <= 25
 
     group = workflow['concurrency']['group']
-    off_train = group.split("'prod-train'")[0]
-    assert "github.event.inputs.mode == 'apid-image-only'" in off_train
-    assert 'apid-install' not in group and 'apid-rollback' not in group
+    clauses = group.split(' || github.event.inputs.environment')
+    assert any(
+        "github.event.inputs.mode == 'apid-image-only'" in c and "format('build-{0}-prod-{1}'" in c for c in clauses
+    )
+    assert any(
+        c.endswith(
+            "(github.event.inputs.mode == 'apid-install' || github.event.inputs.mode == 'apid-rollback')"
+            " && 'deploy-gke-apid-prod'"
+        )
+        for c in clauses
+    )
 
     jobs = workflow['jobs']
     for mode in ('apid-image-only', 'apid-install', 'apid-rollback'):
@@ -672,14 +654,19 @@ def test_apid_modes_publish_off_the_train_and_install_only_at_weight_zero():
     assert 'route["weight"] == 0' in render
     provenance = steps['Verify the image was built from the admitted source']['run']
     assert '"$revision" != "$ADMITTED_SHA" && "$image_tree" != "$tree"' in provenance
-    # The live URL map, not the Helm stage, decides traffic: both writes refuse while it routes to apid.
+    # apid rolls under live traffic; both writes refuse only a release that drops a unit the live
+    # URL map routes to apid (ruling event:ev-df168545de37282ef240).
     names = [s['name'] for s in helm['steps']]
-    url_map = names.index('Refuse while the URL map routes traffic to apid')
+    url_map = names.index('Refuse a release that would drop a routed unit')
     assert url_map < names.index('Install chart at weight 0') and url_map < names.index(
         'Roll back to requested revision'
     )
-    assert 'if' not in steps['Refuse while the URL map routes traffic to apid']
-    assert 'canary.current_weight(' in steps['Refuse while the URL map routes traffic to apid']['run']
+    guard = steps['Refuse a release that would drop a routed unit']
+    assert 'if' not in guard
+    assert 'wave_plan.py" guard "$RUNNER_TEMP/url-map.json" "$RUNNER_TEMP/apid.yaml"' in guard['run']
+    assert 'get manifest "$RELEASE" --revision "$APID_HELM_REVISION"' in guard['run']
+    verify = steps['Verify rollout, image and NEG']['run']
+    assert '.status.containerStatuses[0].imageID' in verify and 'manifest_allowlist' in verify
     before = steps['Record current release']['run']
     assert 'serviceaccount/$SERVICE_ACCOUNT' in before
     # A rollback may only restore a weight-0 revision.
@@ -689,3 +676,43 @@ def test_apid_modes_publish_off_the_train_and_install_only_at_weight_zero():
     # Every helm write in the job names the allowlisted release and never sets a positive weight.
     for step in helm['steps']:
         assert 'canary.weight=1' not in step.get('run', '') and 'canary.weight=10' not in step.get('run', '')
+
+
+@pytest.mark.parametrize('mode', ['platform', 'dispatch'])
+def test_prod_all_skips_zero_scale_backfill(tmp_path, mode):
+    output = tmp_path / 'env'
+    subprocess.run(
+        ['bash', '-c', render(step('Validate deploy profile boundary')['run'])],
+        env=dict(
+            os.environ,
+            CLOUD_RUN_SERVICE='all',
+            SERVICE_IMAGES='',
+            ROLLBACK_REVISION='backend-integration-provfix-off1114',
+            GITHUB_WORKSPACE=str(ROOT),
+            GITHUB_ENV=str(output),
+        ),
+        check=True,
+    )
+    assert 'SELECTED_CLOUD_RUN_SERVICES=backend backend-sync backend-integration' in output.read_text().splitlines()
+    assert selected() == ('backend', 'backend-sync', 'backend-integration')
+    with pytest.raises(ValueError):
+        selected('backend-sync-backfill')
+    assert step('Deploy sync-backfill worker')['if'] == '${{ false }}'
+    assert all('backend-sync-backfill' not in s.get('run', '') for s in STEPS)
+
+    # The retired worker may have maxScale=0. Neither shared mode may read
+    # that cap or bind IAM, but both must still reach the ops-owned queue exit.
+    lifecycle = yaml.safe_load((ROOT / '.github/actions/sync-backfill-lifecycle/action.yml').read_text())
+    active = {}
+    for nested in lifecycle['runs']['steps']:
+        condition = nested['if'][3:-2].replace('inputs.mode', repr(mode))
+        condition = condition.replace('inputs.project_id', repr('based-hardware'))
+        condition = re.sub(r'inputs\.[a-z_]+', repr('true'), condition)
+        if eval(condition.replace('||', 'or').replace('&&', 'and'), {'__builtins__': {}}):
+            active[nested['name']] = nested
+    assert 'Resolve live sync-backfill maxScale' not in active
+    assert 'Bind backend-sync invoker to backfill worker' not in active
+    assert all('deploy-cloudrun' not in s.get('uses', '') for s in active.values())
+    queue = active['Reconcile bounded sync backfill queue']
+    result = subprocess.run(['bash', '-c', render(queue['run'])], capture_output=True, text=True, check=True)
+    assert 'ops file and config-train' in result.stdout

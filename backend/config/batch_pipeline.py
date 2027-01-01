@@ -13,7 +13,7 @@ import secrets
 import threading
 
 from config.rollout_cohorts import rollout_cohort_members
-from typing import Callable, TypeVar
+from typing import Any, Callable, Mapping, TypeVar
 from config.stt_provider_policy import (
     MODULATE_SUPPORTED_LANGUAGES,
     PARAKEET_MODEL_BY_SURFACE,
@@ -47,6 +47,13 @@ def batch_held_dead_letter_enabled() -> bool:
 
 def parked_job_sweeper_enabled() -> bool:
     return kill_switch('BATCH_PARKED_JOB_SWEEPER_ENABLED', log=False)
+
+
+def python_intake_refused() -> bool:
+    """Default off. On, the Python paths Go cannot take stop admitting: repair and
+    prior-content uploads answer the retryable 503, new coalescing holds and
+    allowance unparks stop. Accepted holds and parked units stay as they are."""
+    return os.getenv('BATCH_PIPELINE_PYTHON_INTAKE_REFUSE', '').strip().lower() == 'true'
 
 
 def projection_source_deleted_enabled() -> bool:
@@ -235,6 +242,17 @@ def live_record_enabled_for(owner_id: str) -> bool:
     return resolve_batch_policy(owner_id).live_record_enabled
 
 
+def made_from_uploaded_words(row: Mapping[str, Any]) -> bool:
+    """A conversation created by ``from-segments``: the client sent words, so no recording follows them."""
+    external = row.get('external_data')
+    if not isinstance(external, Mapping):
+        return False
+    evidence = external.get('capture_evidence')
+    return bool(external.get('from_segments_client_session_id')) or (
+        isinstance(evidence, Mapping) and evidence.get('origin') == 'from_segments'
+    )
+
+
 def record_capture_eligible(owner_id: str, capture: dict, *, policy=None) -> bool:
     from config.policy import resolve_batch_policy
 
@@ -243,6 +261,7 @@ def record_capture_eligible(owner_id: str, capture: dict, *, policy=None) -> boo
         policy.live_record_enabled
         and capture.get('private_cloud_sync_enabled')
         and not capture.get('uses_custom_stt')
+        and not made_from_uploaded_words(capture)
         and not capture.get('deleted')
         and not capture.get('discarded')
         and capture.get('data_protection_level', 'enhanced') in {'standard', 'enhanced'}
@@ -262,6 +281,22 @@ def control_candidate_fanout(fanout: int | None = None) -> int:
 
 def admission_parallel_calls_enabled() -> bool:
     return os.getenv('BATCH_ADMISSION_PARALLEL_CALLS', 'true').strip().lower() != 'false'
+
+
+def batched_recheck_enabled() -> bool:
+    """SCA-5987 PR A kill switch: one read-only recheck snapshot per admission batch; false restores per-lease."""
+    return os.getenv('BATCH_ADMISSION_BATCHED_RECHECK_ENABLED', 'true').strip().lower() != 'false'
+
+
+DISPATCH_GRANT_MAX_AGE_ENV = 'BATCH_PIPELINE_DISPATCH_GRANT_MAX_AGE_SECONDS'
+DISPATCH_GRANT_MAX_AGE_CHOICES = {'15': 15, '60': 60}
+
+
+def dispatch_grant_max_age_seconds() -> int:
+    """SCA-5987 PR C: how old a unit's lease-time admission may be for its GPU submit to skip the
+    synchronous recheck. Only the exact strings '15' and '60' enable it; anything else is 0, which
+    rechecks every submit as before."""
+    return DISPATCH_GRANT_MAX_AGE_CHOICES.get(os.getenv(DISPATCH_GRANT_MAX_AGE_ENV, ''), 0)
 
 
 def dispatch_overlap_enabled() -> bool:
@@ -515,6 +550,11 @@ RECOVERY_DISPATCH_INTERVAL_DEFAULT = 5.0
 RECOVERY_DISPATCH_INTERVAL_MAX = 60.0
 
 
+def inline_quarantine_sweep_enabled() -> bool:
+    """Keep the inline scan unless Release disables it alongside a dedicated dispatcher."""
+    return os.getenv('BATCH_PIPELINE_INLINE_QUARANTINE_SWEEP_ENABLED', '').strip().lower() != 'false'
+
+
 def recovery_dispatch_interval_seconds() -> float:
     """Ship-on: serving dispatches quarantine recovery on its own short loop.
 
@@ -617,7 +657,7 @@ ALLOWANCE_HOLD_RETRY_DEFAULT_SECONDS = 1800
 ALLOWANCE_HOLD_RETRY_MAX_SECONDS = 86400
 
 
-def allowance_hold_retry_seconds() -> int:
+def allowance_hold_retry_seconds(*, gpu: bool = False) -> int:
     """Ship-on re-lease hold for an exhausted plan allowance or usage budget.
 
     An exhausted allowance is durable until the plan changes, so a held unit's
@@ -625,8 +665,11 @@ def allowance_hold_retry_seconds() -> int:
     waits; the scheduler escalation ladder keeps today's behaviour below this
     value. ``60`` restores the former short cycle (steady 300 s after
     escalation). Malformed or out-of-range values keep the default.
+    ``gpu`` (GPU spend admission) reads ``BATCH_ALLOWANCE_GPU_HOLD_RETRY_SECONDS``
+    first, so a host serving both lanes keeps a separate provider-STT hold.
     """
-    raw = os.getenv('BATCH_ALLOWANCE_HOLD_RETRY_SECONDS', '').strip()
+    raw = os.getenv('BATCH_ALLOWANCE_GPU_HOLD_RETRY_SECONDS', '').strip() if gpu else ''
+    raw = raw or os.getenv('BATCH_ALLOWANCE_HOLD_RETRY_SECONDS', '').strip()
     if not raw:
         return ALLOWANCE_HOLD_RETRY_DEFAULT_SECONDS
     try:
@@ -835,6 +878,16 @@ def serving_projection_sweep_enabled() -> bool:
     from config.policy import kill_switch
 
     return kill_switch('BATCH_PIPELINE_SERVING_PROJECTION_SWEEP')
+
+
+def sweep_leader_only_enabled() -> bool:
+    """Default on (ops kill switch). A periodic serving pass runs the projection sweep only on the instance
+    holding the ``serving_sweep`` lease; every other instance skips it.
+
+    Off, it runs on every serving instance each tick, so its reads grow with the instance count. Commit and
+    owner wakes, follow-up discovery and attempts, the held-owner drain and Record admission stay on every
+    instance either way. The lease fails open. Kill switch: 'false'."""
+    return os.getenv('BATCH_PIPELINE_SWEEP_LEADER_ONLY', 'true').strip().lower() != 'false'
 
 
 def projection_outbox_enabled() -> bool:

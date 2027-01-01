@@ -107,7 +107,6 @@ def _build_fakes() -> dict[str, ModuleType]:
     vector_db = add('database.vector_db', AutoMockModule('database.vector_db'))
     for attr in (
         'find_similar_memories',
-        'upsert_memory_vector',
         'delete_memory_vector',
         'upsert_vector2',
         'update_vector_metadata',
@@ -138,7 +137,6 @@ def _build_fakes() -> dict[str, ModuleType]:
 
     memories = add('database.memories', AutoMockModule('database.memories'))
     memories.save_memories = MagicMock()
-    memories.delete_memories_for_conversation = MagicMock(return_value={'vector_delete_ids': []})
     memories.get_memories = MagicMock(return_value=[])
 
     redis = add('database.redis_db', AutoMockModule('database.redis_db'))
@@ -181,6 +179,7 @@ def _build_fakes() -> dict[str, ModuleType]:
         'validate_structured_source_segment_ids',
         'generate_summary_with_prompt',
         'SummaryProviderError',
+        'stream_app_result',
     ):
         setattr(conv_proc, attr, MagicMock())
     add('utils.llm.conversation_processing', conv_proc)
@@ -296,6 +295,8 @@ def _add_conversations_fakes(fakes: dict[str, ModuleType]) -> None:
         return dependency
 
     endpoints.get_current_user_uid = _fake_get_current_user_uid
+
+    endpoints.get_current_user_uid_readonly = endpoints.get_current_user_uid
     endpoints.with_rate_limit = _fake_with_rate_limit
     endpoints.get_user = MagicMock()
     endpoints.timeit = lambda fn: fn
@@ -319,6 +320,10 @@ def _add_conversations_fakes(fakes: dict[str, ModuleType]) -> None:
     add('utils.conversations.share_email', AutoMockModule('utils.conversations.share_email'))
     add('utils.conversations.analytics', AutoMockModule('utils.conversations.analytics'))
     add('utils.speaker_identification', AutoMockModule('utils.speaker_identification'))
+    # Evict any cached real copy so the fresh router binds a teaching module that
+    # sees the database.conversations stub above (an earlier file in the same
+    # process may have imported the real one); stub_modules restores it on exit.
+    fakes['utils.speaker_assignment_teaching'] = None
     add('utils.app_integrations', AutoMockModule('utils.app_integrations'))
     add('utils.retrieval.tools.calendar_tools', AutoMockModule('utils.retrieval.tools.calendar_tools'))
     add('utils.retrieval.tools.google_utils', AutoMockModule('utils.retrieval.tools.google_utils'))
@@ -1188,7 +1193,7 @@ def _capture_segment_write(monkeypatch: pytest.MonkeyPatch, conv: Any) -> dict[s
 
     monkeypatch.setattr(conv.conversations_db, 'update_conversation_segments', fake_update)
 
-    def assign(uid, cid, **kwargs):
+    def assign(uid, cid, *, live_capture, **kwargs):
         conversation = conv.deserialize_conversation({})
         raw = conversation.model_dump()
         before = raw['transcript_segments']

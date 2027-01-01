@@ -59,7 +59,6 @@ from utils.conversations.audio_inventory import (
     unreconciled_extents as _unreconciled_extents,
     window_covered as _window_covered,
 )
-from utils.conversations.speaker_grouping_shadow import compare_and_select
 from utils.conversations.speaker_resolution_inputs import (
     manual_speakers as _manual_speakers,
     measured_embedding_seconds,
@@ -984,6 +983,17 @@ def resolve_speakers_for_processing(
         # The persistence transaction reapplies this receipt, but the summary
         # prompt is built first. A resolved voice may include earlier unlabeled
         # fragments; apply the same authority to the in-memory transcript.
+        # Resolution can run for minutes, so read the receipt again: a manual
+        # "me" saved meanwhile must reach notes and memories, not only the
+        # stored transcript. A failed re-read keeps the receipt already read.
+        if receipt_read:
+            try:
+                receipt = conversations_db.get_manual_speaker_receipt(uid, conversation.id)
+            except Exception as error:
+                logger.warning(
+                    'event=conversation_speaker_resolution outcome=manual_receipt_reread_failed exception_type=%s',
+                    type(error).__name__,
+                )
         if receipt_read and (receipt.get('speakers') or receipt.get('segments')):
             try:
                 receipt_applied = _apply_receipt_overlay(conversation, receipt)
@@ -1548,22 +1558,6 @@ def _resolve(
         )
         _without_resolution(conversation, 'no_embeddings', reason=reason, diagnostics=fields)
         return
-
-    resolution = (
-        resolution
-        if batch_resolution
-        else compare_and_select(
-            uid,
-            conversation,
-            resolution,
-            vectors,
-            manual_speakers=manual_speakers,
-            voiceprints=voiceprints,
-            embedding_seconds=score_durations,
-            abstained_segment_ids=abstained,
-            receipt=receipt,
-        )
-    )
 
     try:
         retained = [r for r in (conversation.speaker_match_scores or []) if r['stage'] != 'resolution']

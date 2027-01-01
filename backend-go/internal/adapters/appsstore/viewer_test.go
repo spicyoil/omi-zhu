@@ -4,6 +4,7 @@ import (
 	"errors"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -97,6 +98,15 @@ func TestViewerRedisReadsAreKeyedByTheTenant(t *testing.T) {
 	t.Parallel()
 	b := open(t)
 	viewer, other := b.uid("viewer"), b.uid("other")
+	key := "users:" + viewer + ":app_grants"
+	b.do("HSET", key, "app-1", `["capability:chat"]`)
+	t.Cleanup(func() { b.do("DEL", key) })
+	if grant, err := b.store.Access(t.Context(), b.call(viewer), "app-1"); err != nil || !slices.Equal(grant, []string{"capability:chat"}) {
+		t.Fatalf("grant %v: %v", grant, err)
+	}
+	if grant, err := b.store.Access(t.Context(), b.call(other), "app-1"); err != nil || grant != nil {
+		t.Fatalf("other grant %v: %v", grant, err)
+	}
 	b.do("SADD", "users:"+viewer+":enabled_plugins", "app-1")
 	b.do("SET", "users:"+viewer+":paid_apps:app-1", "app-1")
 	t.Cleanup(func() { b.do("DEL", "users:"+viewer+":enabled_plugins", "users:"+viewer+":paid_apps:app-1") })
@@ -127,7 +137,7 @@ func TestSignalsReadCountersReviewsAndCachedUsage(t *testing.T) {
 	b.do("SET", "apps:"+a+":usage_count", "300")
 	t.Cleanup(func() {
 		b.do("DEL", "plugins:"+a+":installs", "plugins:"+drifted+":installs", "plugins:"+a+":reviews",
-			"plugins:"+drifted+":reviews", "apps:"+a+":money_made", "apps:"+a+":usage_count")
+			"plugins:"+drifted+":reviews", "plugins:"+none+":reviews", "apps:"+a+":money_made", "apps:"+a+":usage_count")
 	})
 	call := b.call(b.uid("viewer"))
 	installs, err := b.store.Installs(t.Context(), call, []string{a, drifted, none})
@@ -148,6 +158,32 @@ func TestSignalsReadCountersReviewsAndCachedUsage(t *testing.T) {
 	}
 	if empty, emptyErr := b.store.Installs(t.Context(), call, nil); emptyErr != nil || len(empty) != 0 {
 		t.Fatalf("no ids reads nothing: %v, %v", empty, emptyErr)
+	}
+}
+
+// A missing review key is unknown, not empty: the catalog reads the app's reviews from
+// Firestore and caches them, an app with none as {}.
+func TestReviewsOnAMissingKeyReadFirestore(t *testing.T) {
+	t.Parallel()
+	b := open(t)
+	reviewed, empty := b.id("reviewed"), b.id("empty")
+	t.Cleanup(func() { b.do("DEL", "plugins:"+reviewed+":reviews", "plugins:"+empty+":reviews") })
+	b.put("plugins_data", reviewed, map[string]any{"score": 2, "review": "b", "uid": b.uid("b")}, "reviews", b.uid("b"))
+	b.put("plugins_data", reviewed, map[string]any{"score": 5, "review": "a", "uid": b.uid("a")}, "reviews", b.uid("a"))
+
+	reviews, err := b.store.Reviews(t.Context(), b.call(b.uid("viewer")), []string{reviewed, empty})
+	if err != nil || len(reviews[reviewed]) != 2 || reviews[reviewed][0].Reviewer != b.uid("a") ||
+		reviews[reviewed][1].Fields["review"] != "b" || len(reviews[empty]) != 0 {
+		t.Fatalf("reviews = %+v, %v", reviews, err)
+	}
+	if cached := b.do("GET", "plugins:"+reviewed+":reviews").Str; !strings.Contains(cached, b.uid("a")) {
+		t.Fatalf("snapshot not cached: %q", cached)
+	}
+	if cached := b.do("GET", "plugins:"+empty+":reviews").Str; cached != "{}" {
+		t.Fatalf("an app with no reviews is cached empty: %q", cached)
+	}
+	if ttl := b.do("TTL", "plugins:"+reviewed+":reviews").Int; ttl <= 0 || ttl > 21600 {
+		t.Fatalf("ttl = %d", ttl)
 	}
 }
 
@@ -207,6 +243,10 @@ func TestDeletingRemembersAMarkerForItsLifetimeAndTreatsRestoredAsNotDeleting(t 
 	warm := b.counted(func() { blocked, err = b.store.Deleting(t.Context(), b.call(""), uids) })
 	if err != nil || !blocked[leaving] || warm != 0 {
 		t.Fatalf("inside its lifetime a marker is remembered: %v after %d reads, %v", blocked, warm, err)
+	}
+	b.put(docstore.MarkerCollection, staying, map[string]any{"wipe_status": "wipe_in_progress"})
+	if live, liveErr := b.store.CurrentDeleting(t.Context(), b.call(""), uids); liveErr != nil || live[leaving] || !live[staying] {
+		t.Fatalf("live markers = %v, %v", live, liveErr)
 	}
 	b.clock.advance(2 * time.Second)
 	if blocked, err = b.store.Deleting(t.Context(), b.call(""), uids); err != nil || blocked[leaving] {

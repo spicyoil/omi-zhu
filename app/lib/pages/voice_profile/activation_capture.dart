@@ -27,6 +27,7 @@ import 'package:omi/services/capture/optimistic_processing.dart';
 import 'package:omi/services/live_preview/live_preview_controller.dart';
 import 'package:omi/services/live_preview/live_preview_coverage.dart';
 import 'package:omi/services/live_preview/live_words_coordinator.dart' show LiveWordsCapturing;
+import 'package:omi/services/retention_tuning.dart';
 import 'package:omi/utils/enums.dart';
 import 'package:omi/utils/audio/wav_bytes.dart';
 import 'package:omi/utils/logger.dart';
@@ -89,8 +90,8 @@ abstract class ActivationCapture {
   /// the phone has its own recogniser, its words ahead of them.
   ValueListenable<String> get liveText;
 
-  /// The server's words alone since [start]. They decide whether the dictation can be finished and
-  /// what its transcript is; the phone's words in [liveText] are display only.
+  /// The server's words alone since [start]. They decide what the transcript is and whether a voice
+  /// sample can be finished; with no sample to learn, [liveText] decides that.
   ValueListenable<String> get heardText;
 
   /// How loud the audio coming in is, 0–1, updated live: Omi visibly hears the person before any
@@ -271,7 +272,7 @@ class PipelineActivationCapture
   /// Seconds of speech (not silence) that make a good sample; the progress fills toward this.
   /// Only loud chunks count, so 12 s of speech is about half a minute of talking: twice the
   /// server's 6 s minimum, and short enough that the step does not drag.
-  static const voiceTargetSeconds = 12;
+  static int get voiceTargetSeconds => RetentionKnob.firstRecordingVoiceSeconds.value;
 
   /// PCM chunks louder than this count as speech for [voiceProgress] (same scale as [_pcmLevel]).
   static const _speechLevel = 0.06;
@@ -353,8 +354,8 @@ class PipelineActivationCapture
   /// Capture changed: a capture start asks for the recogniser again (a capture end drops it), and a
   /// capture stop lets it go. Only an edge counts. A capture end can reach the recogniser before
   /// capture's own state moves (a session roll ends the preview first), so a state still reading
-  /// "recording" never re-admits it; a capture that rolls with no stop in between keeps the
-  /// server's words only until its next start.
+  /// "recording" never re-admits it. An update of the Omi that is already recording is no end: the
+  /// recogniser goes on. A roll to another Omi keeps the server's words only until its next start.
   void _onCaptureChange() {
     if (!_listening) return;
     final capturing = _capture.capturingForLiveWords;
